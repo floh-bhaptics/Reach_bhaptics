@@ -73,7 +73,7 @@ Launch the game normally. If your suit plays a short heartbeat shortly after the
 | `grapple_l`, `grapple_r` | Grapple fired | 1.0 | – |
 | `climbgrab_l`, `climbgrab_r` | Hand grabs a climbable surface | 1.0 | – |
 | `jump` | Jump | 1.0 | – |
-| `land` | Landing faster than 250 cm/s | 0.3 – 1.0 by speed | – |
+| `land` | Landing faster than 250 cm/s | 1.0 | – |
 | `propel` | Boost from the magnetic gloves | 1.0 | – |
 
 Directional patterns should be drawn on the **front** of the vest; the mod rotates them.

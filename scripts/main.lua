@@ -33,9 +33,8 @@ local EXPLOSION_MAX_INTENSITY = 1.0
 local EXPLOSION_MIN_INTENSITY = 0.3
 
 -- Landing: downward speed in cm/s (a jump from standing lands at roughly 400)
-local LAND_MIN_SPEED     = 250    -- slower landings are ignored (steps, small ledges)
-local LAND_FULL_SPEED    = 1200   -- full intensity from here
-local LAND_MIN_INTENSITY = 0.3
+-- Not scaled with the speed: the game always lands the player softly.
+local LAND_MIN_SPEED = 250    -- slower landings are ignored (steps, small ledges)
 
 local BOW_TICK_MS      = 50
 local BOW_DRAW_STEP    = 0.1    -- one BowDraw pulse each time the string moves this much further
@@ -559,16 +558,13 @@ end
 local function OnLanded(Context, LandingVelocity)
     if not BelongsToPlayer(Get(Context)) then return end
     local velocity = ToVector(Get(LandingVelocity))
-    local intensity = 0.6                       -- if the speed can't be read
     if velocity ~= nil then
         local speed = math.abs(velocity.Z)
         Debug("Landed at %.0f cm/s", speed)
         if speed < LAND_MIN_SPEED then return end
-        intensity = LAND_MIN_INTENSITY + (1 - LAND_MIN_INTENSITY)
-            * Clamp((speed - LAND_MIN_SPEED) / (LAND_FULL_SPEED - LAND_MIN_SPEED), 0, 1)
     end
     if Throttled("Land", 200) then return end
-    Effect("Land", intensity)
+    Effect("Land")
 end
 
 -- Boost from the magnetic gloves. May be called every frame while it is active.
