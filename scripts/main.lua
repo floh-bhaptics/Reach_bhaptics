@@ -11,7 +11,7 @@
 local APP_ID  = "6b228571ade9ab1d426bf819"
 local API_KEY = "FmV0md0OESPjUpwt3TCT"
 
-local MOD_VERSION = "0.1.0"   -- keep in sync with the release tag (v0.1.0)
+local MOD_VERSION = "0.1.1"   -- keep in sync with the release tag (v0.1.1)
 local MOD_TAG     = "[Reach_bhaptics] "
 local DEBUG       = true      -- true: log every hook registration and every effect. Set to false for a release!
 
@@ -106,6 +106,24 @@ end
 
 -- ─── Connect to bHaptics Player ───────────────────────────────────────────────
 
+-- Every event that the mod plays
+local EVENTS = {
+    "HeartBeat", "BulletHit", "ExplosionHit", "Impact", "ExplosionNearby", "Death", "Heal",
+    "Recoil_L", "Recoil_R", "BowDraw_L", "BowDraw_R", "BowRelease_L", "BowRelease_R",
+    "ShieldBlock_L", "ShieldBlock_R", "ShieldBash_L", "ShieldBash_R",
+    "ShieldThrow_L", "ShieldThrow_R", "ShieldCatch_L", "ShieldCatch_R",
+    "Grapple_L", "Grapple_R", "ClimbGrab_L", "ClimbGrab_R", "Jump", "Land", "Propel",
+}
+
+-- Debug only: the SDK doesn't report an error for an unknown event, so list the
+-- pattern length it knows for each one. An event without a length is missing.
+local function LogEvents()
+    for _, name in ipairs(EVENTS) do
+        local ran, ms = pcall(bhaptics.get_event_time, name)
+        Log(string.format("Event %-16s %s ms", name:lower(), ran and tostring(ms) or "?"))
+    end
+end
+
 local function Connect()
     local initOk, initErr = bhaptics.registry_and_init(API_KEY, APP_ID, "{}")
     if not initOk then
@@ -114,6 +132,7 @@ local function Connect()
     end
     Log("Connected.")
     ExecuteInGameThreadWithDelay(500, function() Effect("HeartBeat") end)
+    if DEBUG then ExecuteInGameThreadWithDelay(5000, LogEvents) end
 end
 
 if bhaptics.is_player_installed() and not bhaptics.is_player_running() then
@@ -281,6 +300,17 @@ local function Movement()
     return player and Prop(player, "AtlasMovementComponentReference") or nil
 end
 
+-- True from the moment of death until the respawn. The game drops and stows the
+-- player's weapons in that time, which must not play anything.
+local lastDeath = -10000
+local function IsDead()
+    if NowMs() - lastDeath < 500 then return true end
+    local player = Player()
+    local health = player and Prop(player, "AtlasDamageableComponentReference")
+    local ran, dead = pcall(function() return health.IsDead end)
+    return ran and dead == true
+end
+
 -- ─── Direction helpers ────────────────────────────────────────────────────────
 
 local function HeadYaw()
@@ -323,6 +353,11 @@ local function DamageEffect(eventName, component, damage, angle)
     local maxHealth = nil
     pcall(function() maxHealth = component:GetModifiedMaxHealth() end)
     if type(maxHealth) ~= "number" or maxHealth <= 0 then maxHealth = 500 end
+    -- Death zones (bottomless pits, ...) deal near-infinite damage: only play Death
+    if damage > maxHealth * 100 then
+        Debug("Killed instantly")
+        return
+    end
 
     local now = NowMs()
     if damageBurst == nil or now - damageBurst.start > DAMAGE_BURST_MS then
@@ -376,7 +411,8 @@ end
 
 local function OnDeath(Context)
     if not BelongsToPlayer(Get(Context)) then return end
-    if Throttled("Death", 2000) then return end
+    lastDeath = NowMs()
+    if Throttled("Death", 1000) then return end
     Effect("Death")
 end
 
@@ -503,7 +539,7 @@ end
 -- ─── Shield ───────────────────────────────────────────────────────────────────
 
 -- EShieldState, as listed in the object dump
-local SHIELD_HELD, SHIELD_THROWN, SHIELD_STUCK, SHIELD_RECALLING = 1, 2, 3, 4
+local SHIELD_HELD, SHIELD_THROWN, SHIELD_STUCK, SHIELD_RECALLING, SHIELD_STOWED = 1, 2, 3, 4, 5
 
 local shieldHand  = nil      -- last hand on the shield
 local shieldState = nil
@@ -513,6 +549,7 @@ local function OnShieldGrabbed(Context, Coupler, Other)
     local hand = HandOfCoupler(Get(Other)) or HandOfCoupler(Get(Coupler))
     if hand == nil then return end
     shieldHand = hand
+    if IsDead() then return end
     HandEffect("ShieldCatch", hand, shieldAway and 1.0 or 0.5)   -- softer when only equipped
     shieldAway = false
 end
@@ -520,14 +557,24 @@ end
 local function OnShieldState(Context, NewState)
     local state = Get(NewState)
     if type(state) ~= "number" or state == shieldState then return end
-    Debug("Shield state %s -> %d", tostring(shieldState), state)
+    local previous = shieldState
+    Debug("Shield state %s -> %d", tostring(previous), state)
     shieldState = state
     if state == SHIELD_THROWN then
-        shieldAway = true
-        HandEffect("ShieldThrow", shieldHand)
-    elseif state == SHIELD_STUCK or state == SHIELD_RECALLING then
-        shieldAway = true
-    elseif state ~= SHIELD_HELD then
+        -- Dropping the shield looks like a throw, but it gets stowed right away
+        local hand = shieldHand
+        ExecuteInGameThreadWithDelay(30, function()
+            if shieldState == SHIELD_STOWED or shieldState == SHIELD_HELD or IsDead() then return end
+            shieldAway = true
+            HandEffect("ShieldThrow", hand)
+        end)
+    elseif state == SHIELD_STOWED then
+        -- A thrown shield that flies back on its own ends up stowed, not in the hand
+        if shieldAway and previous == SHIELD_RECALLING and not IsDead() then
+            HandEffect("ShieldCatch", shieldHand)
+        end
+        shieldAway = false
+    elseif state ~= SHIELD_HELD and state ~= SHIELD_STUCK and state ~= SHIELD_RECALLING then
         shieldAway = false
     end
 end
@@ -579,8 +626,11 @@ end
 local function OnGrapple(Context)
     local arm = Get(Context)
     if not BelongsToPlayer(arm) then return end
-    local hand = PathOf(arm):match("GrapplingArm_R$") and "Right" or "Left"
+    local armHand = PathOf(arm):match("GrapplingArm_R$") and "Right" or "Left"
+    local activeHand = HandOfCoupler(Prop(arm, "ActiveHandCoupler"))
+    local hand = activeHand or armHand
     if Throttled("Grapple" .. hand, 400) then return end
+    Debug("Grapple: active hand %s, arm component %s", tostring(activeHand), armHand)
     HandEffect("Grapple", hand)
 end
 
@@ -673,13 +723,37 @@ local HOOKS = {
     { "/Script/Atlas.AtlasPawn:OnRightHandCoupled",                                     OnHandCoupled("Right") },
 }
 
+-- Debug only: functions that are just written to the log, to find out when the
+-- game calls them and whether one of them suits an effect better.
+local PROBES = {
+    PAWN .. "BP_AtlasGrapplingArm.BP_AtlasGrapplingArm_C:OnGrabPressed",
+    PAWN .. "BP_AtlasGrapplingArm.BP_AtlasGrapplingArm_C:AttachDroneToTarget",
+    PAWN .. "BP_AtlasGrapplingArm.BP_AtlasGrapplingArm_C:PlayGrappleAttachAudio",
+    PAWN .. "BP_AtlasGrapplingArm.BP_AtlasGrapplingArm_C:StopZippingPlayer",
+    PAWN .. "BP_MovementMode_Climbing.BP_MovementMode_Climbing_C:StartFlingThrust",
+    PAWN .. "BP_PlayerPropulsionComponent.BP_PlayerPropulsionComponent_C:PropelPlayer",
+    WEAPONS .. "Tools/Injector/BP_Injector.BP_Injector_C:TryInject",
+    WEAPONS .. "Tools/Injector/BP_Injector.BP_Injector_C:PlayInjectionAudio",
+}
+if DEBUG then
+    for _, path in ipairs(PROBES) do
+        local name = path:match("([^.]+)$")
+        HOOKS[#HOOKS + 1] = { path, function(Context)
+            if Throttled("Probe " .. name, 250) then return end
+            Debug("Probe %s (%s)", name, tostring((PathOf(Get(Context)) or "?"):match("([^.]+)$")))
+        end }
+    end
+end
+
 -- ─── Deferred hook registration ───────────────────────────────────────────────
 -- Nothing is hooked at startup. A poll loop waits until the player exists, then
 -- registers every hook whose class is loaded. Classes that load later are picked
--- up on a later pass. If a class gets reloaded at a new address, its hooks are
--- registered again on the new class.
+-- up on a later pass.
+-- Every hook is registered only once: UE4SS 4 finds hooks by the function's name,
+-- so they keep working when a level change reloads the class. Registering them
+-- again would play every effect twice.
 
-local registered = {}   -- path -> class address
+local registered = {}   -- path -> true
 local failed     = {}   -- path -> class address at the time registration failed
 
 local function ObjectAddress(obj)
@@ -704,10 +778,10 @@ local function RegisterAvailableHooks()
         local cls = StaticFindObject(path:match("^(.-):"))
         if IsValid(cls) then
             local addr = ObjectAddress(cls)
-            if registered[path] ~= addr and failed[path] ~= addr then
+            if not registered[path] and failed[path] ~= addr then
                 local ran, err = pcall(RegisterHook, path, Safe(path, callback))
                 if ran then
-                    registered[path] = addr
+                    registered[path] = true
                     failed[path] = nil
                     added = added + 1
                     Debug("Hooked %s", path)

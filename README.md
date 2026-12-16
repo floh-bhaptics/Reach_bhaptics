@@ -69,7 +69,7 @@ Launch the game normally. If your suit plays a short heartbeat shortly after the
 | `shieldblock_l`, `shieldblock_r` | Held shield is hit | 1.0 | – |
 | `shieldbash_l`, `shieldbash_r` | Shield bash | 1.0 | – |
 | `shieldthrow_l`, `shieldthrow_r` | Shield thrown | 1.0 | – |
-| `shieldcatch_l`, `shieldcatch_r` | Shield caught, or equipped | 1.0 caught, 0.5 equipped | – |
+| `shieldcatch_l`, `shieldcatch_r` | Shield caught, or equipped | 1.0 caught or returned, 0.5 equipped | – |
 | `grapple_l`, `grapple_r` | Grapple fired | 1.0 | – |
 | `climbgrab_l`, `climbgrab_r` | Hand grabs a climbable surface | 1.0 | – |
 | `jump` | Jump | 1.0 | – |
