@@ -1,0 +1,787 @@
+-- Reach_bhaptics
+-- UE4SS Lua mod for Reach (nDreams, Unreal Engine 5.4)
+-- Triggers haptic feedback on bHaptics devices via bhaptics_wrapper.dll
+--
+-- Needs UE4SS 4.0.0 or newer (3.0.1 does not support Unreal Engine 5.4).
+--
+-- The damage, gun and bow hooks, and the way the player's hands are read, were
+-- worked out by HarlockBcn for ReachTweaks (MIT license):
+-- https://github.com/HarlockBcn/reach-vr-tweaks
+
+local APP_ID  = "6b228571ade9ab1d426bf819"
+local API_KEY = "FmV0md0OESPjUpwt3TCT"
+
+local MOD_VERSION = "0.1.0"   -- keep in sync with the release tag (v0.1.0)
+local MOD_TAG     = "[Reach_bhaptics] "
+local DEBUG       = true      -- true: log every hook registration and every effect. Set to false for a release!
+
+-- ─── Tuning ───────────────────────────────────────────────────────────────────
+
+local POLL_INTERVAL_MS = 2000   -- how often we look for the player / newly loaded blueprints
+local HEARTBEAT_MS     = 1000   -- low-health heartbeat interval
+local LOW_HEALTH       = 0.3    -- share of max health below which the heartbeat plays
+
+-- Damage: the intensity grows with the share of max health that a hit takes
+local DAMAGE_MIN_INTENSITY = 0.4
+local DAMAGE_FULL_AT       = 0.15   -- a hit for 15 % of max health plays at full intensity
+local DAMAGE_BURST_MS      = 80     -- pellets hit several times within this time: they count as one hit
+local DAMAGE_TWIN_MS       = 30     -- every point/radial hit is followed by a generic one for the same damage
+
+-- Explosions near the player that may not do any damage, as in MOHABHaptics
+local EXPLOSION_RADIUS        = 2500   -- Unreal units (cm) = 25 m
+local EXPLOSION_MAX_INTENSITY = 1.0
+local EXPLOSION_MIN_INTENSITY = 0.3
+
+-- Landing: downward speed in cm/s (a jump from standing lands at roughly 400)
+local LAND_MIN_SPEED     = 250    -- slower landings are ignored (steps, small ledges)
+local LAND_FULL_SPEED    = 1200   -- full intensity from here
+local LAND_MIN_INTENSITY = 0.3
+
+local BOW_TICK_MS      = 50
+local BOW_DRAW_STEP    = 0.1    -- one BowDraw pulse each time the string moves this much further
+local BOW_SHOT_MIN     = 0.25   -- letting go of the string below this draw is not a shot
+
+-- Recoil intensity per weapon (matched against the class name)
+local RECOIL = {
+    { "Handgun",         0.7 },
+    { "Shotgun",         1.0 },
+    { "GrenadeLauncher", 1.0 },
+}
+local RECOIL_DEFAULT  = 0.8
+local RECOIL_OFF_HAND = 0.6    -- factor for the supporting hand
+
+-- ─── Logging ──────────────────────────────────────────────────────────────────
+
+local function Log(msg)
+    print(MOD_TAG .. tostring(msg) .. "\n")
+end
+
+local function Debug(fmt, ...)
+    if DEBUG then Log(string.format(fmt, ...)) end
+end
+
+local reportedErrors = {}
+local function LogOnce(msg)
+    if reportedErrors[msg] then return end
+    reportedErrors[msg] = true
+    Log(msg)
+end
+
+if LoopInGameThreadWithDelay == nil or ExecuteInGameThreadWithDelay == nil then
+    Log("ERROR: This mod needs UE4SS 4.0.0 or newer.")
+    return
+end
+
+-- ─── Load wrapper ─────────────────────────────────────────────────────────────
+
+local ok, bhaptics = pcall(require, "bhaptics_wrapper")
+if not ok then
+    Log("ERROR: Could not load bhaptics_wrapper.dll")
+    Log(tostring(bhaptics))
+    return
+end
+
+-- ─── bHaptics play helpers ────────────────────────────────────────────────────
+-- Event names are CamelCase here for readability; the wrapper converts them to
+-- lower case before they go to the SDK.
+
+-- Effect(name [, intensity, duration, angleX, offsetY])
+local function Effect(eventName, intensity, duration, angleX, offsetY)
+    intensity = intensity or 1.0
+    angleX    = (angleX or 0.0) % 360
+    Debug("Effect %s (intensity %.2f, angle %.0f)", eventName, intensity, angleX)
+    local reqId = bhaptics.play_param(eventName, 0, intensity, duration or 1.0, angleX, offsetY or 0.0)
+    if type(reqId) == "number" and reqId < 0 then
+        LogOnce("Could not play '" .. eventName .. "' - does the event exist in the developer portal?")
+    end
+end
+
+local function Suffix(hand)
+    return hand == "Left" and "_L" or "_R"
+end
+
+local function HandEffect(eventName, hand, intensity)
+    if hand == nil then return end
+    Effect(eventName .. Suffix(hand), intensity)
+end
+
+-- ─── Connect to bHaptics Player ───────────────────────────────────────────────
+
+local function Connect()
+    local initOk, initErr = bhaptics.registry_and_init(API_KEY, APP_ID, "{}")
+    if not initOk then
+        Log("ERROR: Init failed: " .. tostring(initErr))
+        return
+    end
+    Log("Connected.")
+    ExecuteInGameThreadWithDelay(500, function() Effect("HeartBeat") end)
+end
+
+if bhaptics.is_player_installed() and not bhaptics.is_player_running() then
+    Log("bHaptics Player not running, launching it...")
+    bhaptics.launch_player(true)
+    ExecuteInGameThreadWithDelay(3000, Connect)
+else
+    Connect()
+end
+
+-- ─── General helpers ──────────────────────────────────────────────────────────
+
+local function Clamp(v, lo, hi)
+    return math.max(lo, math.min(hi, v))
+end
+
+local function NowMs()
+    return os.clock() * 1000
+end
+
+-- True if the same key was used less than ms ago
+local lastUse = {}
+local function Throttled(key, ms)
+    local now = NowMs()
+    if lastUse[key] and now - lastUse[key] < ms then return true end
+    lastUse[key] = now
+    return false
+end
+
+local function IsValid(obj)
+    if obj == nil then return false end
+    local ran, valid = pcall(function() return obj:IsValid() end)
+    return ran and valid == true
+end
+
+-- Value of a hook parameter, nil if it can't be read
+local function Get(param)
+    if param == nil then return nil end
+    local ran, value = pcall(function() return param:get() end)
+    if ran then return value end
+    return nil
+end
+
+-- Object property, nil if it isn't a valid object
+local function Prop(obj, name)
+    local ran, value = pcall(function() return obj[name] end)
+    if ran and IsValid(value) then return value end
+    return nil
+end
+
+-- Copies X/Y/Z out of whatever UE4SS hands us (struct userdata or table)
+local function ToVector(v)
+    if v == nil then return nil end
+    local ran, x, y, z = pcall(function() return v.X, v.Y, v.Z end)
+    if ran and type(x) == "number" and type(y) == "number" and type(z) == "number" then
+        return { X = x, Y = y, Z = z }
+    end
+    return nil
+end
+
+local function ActorLocation(actor)
+    if not IsValid(actor) then return nil end
+    local ran, location = pcall(function() return actor:K2_GetActorLocation() end)
+    return ran and ToVector(location) or nil
+end
+
+-- Full path of an object without the class name in front
+local function PathOf(obj)
+    if not IsValid(obj) then return nil end
+    local ran, name = pcall(function() return obj:GetFullName() end)
+    if not ran or type(name) ~= "string" then return nil end
+    return name:match("^%S+%s+(.+)$") or name
+end
+
+-- UE4SS arrays as a plain table of valid objects
+local function ArrayToTable(array)
+    local out = {}
+    if array == nil then return out end
+    if type(array) == "table" then
+        for _, value in ipairs(array) do
+            if IsValid(value) then out[#out + 1] = value end
+        end
+        return out
+    end
+    pcall(function()
+        array:ForEach(function(_, element)
+            local value = Get(element)
+            if IsValid(value) then out[#out + 1] = value end
+        end)
+    end)
+    return out
+end
+
+-- ─── Player ───────────────────────────────────────────────────────────────────
+-- Only object paths are kept between frames, never the objects themselves: a
+-- stale object reference can crash the game after a level change.
+
+local HANDS = { "Left", "Right" }
+local playerPath = nil
+
+local function Player()
+    if playerPath == nil then return nil end
+    local player = StaticFindObject(playerPath)
+    if IsValid(player) then return player end
+    return nil
+end
+
+-- True for the player pawn itself and everything that belongs to it. The pause
+-- menu has its own pawn with the same components, which must not play anything.
+local function BelongsToPlayer(obj)
+    if playerPath == nil then return false end
+    local path = PathOf(obj)
+    if path == nil then return false end
+    return path == playerPath or path:sub(1, #playerPath + 1) == playerPath .. "."
+end
+
+local function HandCoupler(hand)
+    if playerPath == nil then return nil end
+    local coupler = StaticFindObject(playerPath .. ".NDNTCouplerHand_" .. hand)
+    if IsValid(coupler) then return coupler end
+    return nil
+end
+
+-- "Left" / "Right" if the coupler is one of the player's hands
+local function HandOfCoupler(coupler)
+    if playerPath == nil then return nil end
+    local path = PathOf(coupler)
+    for _, hand in ipairs(HANDS) do
+        if path == playerPath .. ".NDNTCouplerHand_" .. hand then return hand end
+    end
+    return nil
+end
+
+local function Partners(coupler)
+    if not IsValid(coupler) then return {} end
+    local ran, partners = pcall(function() return coupler:GetPartners() end)
+    return ran and ArrayToTable(partners) or {}
+end
+
+-- List of the player's hands that hold the actor
+local function HandsHolding(actor)
+    local hands = {}
+    local actorPath = PathOf(actor)
+    if actorPath == nil then return hands end
+    for _, hand in ipairs(HANDS) do
+        for _, partner in ipairs(Partners(HandCoupler(hand))) do
+            local ran, owner = pcall(function() return partner:GetOwner() end)
+            if ran and PathOf(owner) == actorPath then
+                hands[#hands + 1] = hand
+                break
+            end
+        end
+    end
+    return hands
+end
+
+local function OtherHand(hand)
+    if hand == "Left" then return "Right" end
+    if hand == "Right" then return "Left" end
+    return nil
+end
+
+local function Movement()
+    local player = Player()
+    return player and Prop(player, "AtlasMovementComponentReference") or nil
+end
+
+-- ─── Direction helpers ────────────────────────────────────────────────────────
+
+local function HeadYaw()
+    local movement = Movement()
+    local player = Player()
+    local head = (movement and Prop(movement, "Headset")) or (player and Prop(player, "HeadReference"))
+    local ran, yaw = pcall(function() return head:K2_GetComponentRotation().Yaw end)
+    if ran and type(yaw) == "number" then return yaw end
+    ran, yaw = pcall(function() return player:K2_GetActorRotation().Yaw end)
+    if ran and type(yaw) == "number" then return yaw end
+    return nil
+end
+
+-- bHaptics angle of a world direction that points from the player to the source.
+-- 0 = front, counter-clockwise: 90 = left, 180 = back, 270 = right
+local function VestAngle(direction)
+    if direction == nil then return nil end
+    if math.abs(direction.X) < 0.001 and math.abs(direction.Y) < 0.001 then return nil end
+    local yaw = HeadYaw()
+    if yaw == nil then return nil end
+    local sourceYaw = math.deg(math.atan(direction.Y, direction.X))
+    return (yaw - sourceYaw) % 360
+end
+
+-- Same for a location; nil if it is too close to the player to tell
+local function VestAngleTo(location, minDistance)
+    local playerLocation = ActorLocation(Player())
+    if location == nil or playerLocation == nil then return nil end
+    local dx, dy = location.X - playerLocation.X, location.Y - playerLocation.Y
+    if math.sqrt(dx * dx + dy * dy) < (minDistance or 20) then return nil end
+    return VestAngle({ X = dx, Y = dy, Z = 0 })
+end
+
+-- ─── Damage ───────────────────────────────────────────────────────────────────
+
+local damageBurst = nil         -- { start, damage, played }
+local lastSpecificHit = -1000   -- time of the last point/radial hit
+
+local function DamageEffect(eventName, component, damage, angle)
+    local maxHealth = nil
+    pcall(function() maxHealth = component:GetModifiedMaxHealth() end)
+    if type(maxHealth) ~= "number" or maxHealth <= 0 then maxHealth = 500 end
+
+    local now = NowMs()
+    if damageBurst == nil or now - damageBurst.start > DAMAGE_BURST_MS then
+        damageBurst = { start = now, damage = 0, played = 0 }
+    end
+    damageBurst.damage = damageBurst.damage + damage
+
+    local share = Clamp(damageBurst.damage / (maxHealth * DAMAGE_FULL_AT), 0, 1)
+    local intensity = DAMAGE_MIN_INTENSITY + (1 - DAMAGE_MIN_INTENSITY) * share
+    -- The first hit of a burst plays at once, later ones only if they make it clearly stronger
+    if damageBurst.played > 0 and intensity < damageBurst.played + 0.2 then return end
+    damageBurst.played = intensity
+
+    Debug("%s: %.1f damage of %.0f max health, %s", eventName, damage, maxHealth,
+        angle and string.format("angle %.0f", angle) or "no direction")
+    Effect(eventName, intensity, 1, angle or 0)
+end
+
+local function IsPlayerHit(actor, damage)
+    return type(damage) == "number" and damage > 0 and playerPath ~= nil and PathOf(actor) == playerPath
+end
+
+-- Shots
+local function OnPointDamage(Context, DamagedActor, Damage, InstigatedBy, HitLocation, HitComponent, BoneName,
+                             ShotFromDirection, DamageType, DamageCauser)
+    local damage = Get(Damage)
+    if not IsPlayerHit(Get(DamagedActor), damage) then return end
+    lastSpecificHit = NowMs()
+    local direction = ToVector(Get(ShotFromDirection))   -- flight direction of the bullet
+    local angle = direction and VestAngle({ X = -direction.X, Y = -direction.Y, Z = 0 })
+        or VestAngleTo(ActorLocation(Get(DamageCauser)))
+    DamageEffect("BulletHit", Get(Context), damage, angle)
+end
+
+-- Explosions
+local function OnRadialDamage(Context, DamagedActor, Damage, DamageType, Origin)
+    local damage = Get(Damage)
+    if not IsPlayerHit(Get(DamagedActor), damage) then return end
+    lastSpecificHit = NowMs()
+    DamageEffect("ExplosionHit", Get(Context), damage, VestAngleTo(ToVector(Get(Origin))))
+end
+
+-- Everything else: melee, falling, ... Also called a second time for every shot
+-- and explosion, right after the two functions above.
+local function OnAnyDamage(Context, DamagedActor, Damage, DamageType, InstigatedBy, DamageCauser)
+    local damage = Get(Damage)
+    if not IsPlayerHit(Get(DamagedActor), damage) then return end
+    if NowMs() - lastSpecificHit < DAMAGE_TWIN_MS then return end
+    DamageEffect("Impact", Get(Context), damage, VestAngleTo(ActorLocation(Get(DamageCauser))))
+end
+
+local function OnDeath(Context)
+    if not BelongsToPlayer(Get(Context)) then return end
+    if Throttled("Death", 2000) then return end
+    Effect("Death")
+end
+
+local function OnInjectorUsed()
+    if Throttled("Heal", 1000) then return end
+    Effect("Heal")
+end
+
+-- ─── Explosions near the player ───────────────────────────────────────────────
+-- A ground rumble that fades with the distance. Not directional on purpose, the
+-- pattern belongs in the lower back. Explosions that do damage also play ExplosionHit.
+
+local function ExplosionAt(location)
+    local playerLocation = ActorLocation(Player())
+    if location == nil or playerLocation == nil then return end
+    local dx, dy, dz = location.X - playerLocation.X, location.Y - playerLocation.Y, location.Z - playerLocation.Z
+    local distance = math.sqrt(dx * dx + dy * dy + dz * dz)
+    if distance > EXPLOSION_RADIUS then
+        Debug("Explosion at %.0f units, too far", distance)
+        return
+    end
+    if Throttled("Explosion", 50) then return end
+    local intensity = EXPLOSION_MAX_INTENSITY
+        - (EXPLOSION_MAX_INTENSITY - EXPLOSION_MIN_INTENSITY) * (distance / EXPLOSION_RADIUS)
+    Debug("Explosion at %.0f units", distance)
+    Effect("ExplosionNearby", intensity)
+end
+
+local function OnExplode(Context, Origin)
+    ExplosionAt(ToVector(Get(Origin)))
+end
+
+local function OnLauncherGrenadeHit(Context)
+    ExplosionAt(ActorLocation(Get(Context)))
+end
+
+-- ─── Guns ─────────────────────────────────────────────────────────────────────
+
+local function OnGunFired(Context)
+    local gun = Get(Context)
+    local hands = HandsHolding(gun)
+    if #hands == 0 then return end              -- an enemy's gun
+    local path = PathOf(gun)
+    -- The native Fire and the blueprint's own Fire both end up here for one shot
+    if Throttled("Fire " .. path, 45) then return end
+
+    local intensity = RECOIL_DEFAULT
+    for _, entry in ipairs(RECOIL) do
+        if path:find(entry[1], 1, true) then intensity = entry[2] end
+    end
+
+    -- With both hands on the gun, the one on the grip gets the full recoil
+    local mainHand = hands[1]
+    if #hands == 2 then
+        mainHand = nil
+        local ran, grip = pcall(function() return gun:GetMainCoupler() end)
+        if ran then
+            for _, partner in ipairs(Partners(grip)) do
+                mainHand = mainHand or HandOfCoupler(partner)
+            end
+        end
+    end
+
+    for _, hand in ipairs(hands) do
+        local factor = (mainHand == nil or hand == mainHand) and 1 or RECOIL_OFF_HAND
+        HandEffect("RecoilArm",  hand, intensity * factor)
+        HandEffect("RecoilVest", hand, intensity * factor)
+    end
+end
+
+-- ─── Bow ──────────────────────────────────────────────────────────────────────
+
+local bowPath  = nil     -- bow in the player's hand
+local bowHand  = nil
+local bowDraw  = 0       -- 0..1
+local bowStep  = 0       -- last BowDraw step that was played
+
+local function ReadDraw()
+    if bowPath == nil then return nil end
+    local bow = StaticFindObject(bowPath)
+    if not IsValid(bow) then return nil end
+    local resolver = Prop(bow, "BowResolver")
+    local ran, draw = pcall(function() return resolver.CurrentDraw / resolver.MaxDraw end)
+    if ran and type(draw) == "number" and draw == draw then return Clamp(draw, 0, 1) end
+    return nil
+end
+
+local function OnBowGrabbed(Context, Coupler, Other)
+    local hand = HandOfCoupler(Get(Other)) or HandOfCoupler(Get(Coupler))
+    if hand == nil then return end
+    bowPath, bowHand, bowDraw, bowStep = PathOf(Get(Context)), hand, 0, 0
+    Debug("Bow in %s hand", hand)
+end
+
+local function OnBowReleased(Context)
+    if PathOf(Get(Context)) ~= bowPath then return end
+    bowPath, bowHand, bowDraw, bowStep = nil, nil, 0, 0
+end
+
+local function BowShot()
+    if bowPath == nil then return end
+    local draw = math.max(ReadDraw() or 0, bowDraw)
+    if draw < BOW_SHOT_MIN then return end
+    if Throttled("BowShot", 300) then return end
+    Debug("Bow shot at %.2f draw", draw)
+    HandEffect("BowRelease", bowHand, 0.4 + 0.6 * draw)
+    bowDraw, bowStep = 0, 0
+end
+
+local function BowTick()
+    if bowPath == nil then return end
+    local draw = ReadDraw()
+    if draw == nil then
+        if not IsValid(StaticFindObject(bowPath)) then bowPath, bowHand = nil, nil end
+        return
+    end
+    bowDraw = draw
+    local step = math.floor(draw / BOW_DRAW_STEP + 0.001)
+    if step > bowStep then
+        HandEffect("BowDraw", OtherHand(bowHand), 0.2 + 0.8 * draw)
+    end
+    bowStep = step
+end
+
+-- ─── Shield ───────────────────────────────────────────────────────────────────
+
+-- EShieldState, as listed in the object dump
+local SHIELD_HELD, SHIELD_THROWN, SHIELD_STUCK, SHIELD_RECALLING = 1, 2, 3, 4
+
+local shieldHand  = nil      -- last hand on the shield
+local shieldState = nil
+local shieldAway  = false    -- thrown and not caught yet
+
+local function OnShieldGrabbed(Context, Coupler, Other)
+    local hand = HandOfCoupler(Get(Other)) or HandOfCoupler(Get(Coupler))
+    if hand == nil then return end
+    shieldHand = hand
+    HandEffect("ShieldCatch", hand, shieldAway and 1.0 or 0.5)   -- softer when only equipped
+    shieldAway = false
+end
+
+local function OnShieldState(Context, NewState)
+    local state = Get(NewState)
+    if type(state) ~= "number" or state == shieldState then return end
+    Debug("Shield state %s -> %d", tostring(shieldState), state)
+    shieldState = state
+    if state == SHIELD_THROWN then
+        shieldAway = true
+        HandEffect("ShieldThrow", shieldHand)
+    elseif state == SHIELD_STUCK or state == SHIELD_RECALLING then
+        shieldAway = true
+    elseif state ~= SHIELD_HELD then
+        shieldAway = false
+    end
+end
+
+-- The player blocks a hit with the shield
+local function OnShieldDamage(Context, DamagedActor, Damage)
+    local damage = Get(Damage)
+    if type(damage) ~= "number" or damage <= 0 then return end
+    local hands = HandsHolding(Get(Context))
+    if #hands == 0 or Throttled("ShieldBlock", DAMAGE_BURST_MS) then return end
+    for _, hand in ipairs(hands) do HandEffect("ShieldBlock", hand) end
+end
+
+local function OnShieldBash(Context)
+    local hands = HandsHolding(Get(Context))
+    if #hands == 0 or Throttled("ShieldBash", 200) then return end
+    for _, hand in ipairs(hands) do HandEffect("ShieldBash", hand) end
+end
+
+-- ─── Movement ─────────────────────────────────────────────────────────────────
+
+local function OnJump(Context)
+    if not BelongsToPlayer(Get(Context)) then return end
+    if Throttled("Jump", 300) then return end
+    Effect("Jump")
+end
+
+local function OnLanded(Context, LandingVelocity)
+    if not BelongsToPlayer(Get(Context)) then return end
+    local velocity = ToVector(Get(LandingVelocity))
+    local intensity = 0.6                       -- if the speed can't be read
+    if velocity ~= nil then
+        local speed = math.abs(velocity.Z)
+        Debug("Landed at %.0f cm/s", speed)
+        if speed < LAND_MIN_SPEED then return end
+        intensity = LAND_MIN_INTENSITY + (1 - LAND_MIN_INTENSITY)
+            * Clamp((speed - LAND_MIN_SPEED) / (LAND_FULL_SPEED - LAND_MIN_SPEED), 0, 1)
+    end
+    if Throttled("Land", 200) then return end
+    Effect("Land", intensity)
+end
+
+-- Boost from the magnetic gloves. May be called every frame while it is active.
+local propelled = false
+local function OnPropulsion(Context, IsActive)
+    if not BelongsToPlayer(Get(Context)) then return end
+    local active = Get(IsActive) == true
+    if active and not propelled then Effect("Propel") end
+    propelled = active
+end
+
+local function OnGrapple(Context)
+    local arm = Get(Context)
+    if not BelongsToPlayer(arm) then return end
+    local hand = PathOf(arm):match("GrapplingArm_R$") and "Right" or "Left"
+    if Throttled("Grapple" .. hand, 400) then return end
+    HandEffect("Grapple", hand)
+end
+
+-- Climbing: a hand that couples to something holds either an object or a
+-- climbable surface. The climbing movement modes know which, one moment later.
+
+local CLIMB_MODES = { "BP_MovementMode_Climbing_C", "BP_MovementMode_Shimmying_C" }
+local climbModePaths = {}
+
+local function FindClimbModes()
+    climbModePaths = {}
+    for _, className in ipairs(CLIMB_MODES) do
+        for _, mode in ipairs(FindAllOf(className) or {}) do
+            if BelongsToPlayer(mode) then climbModePaths[#climbModePaths + 1] = PathOf(mode) end
+        end
+    end
+    Debug("Found %d climbing modes", #climbModePaths)
+end
+
+local function IsHandClimbing(hand)
+    local coupler = HandCoupler(hand)
+    if coupler == nil then return false end
+    for _, path in ipairs(climbModePaths) do
+        local mode = StaticFindObject(path)
+        if IsValid(mode) then
+            local ran, climbing = pcall(function() return mode:IsHandClimbing(coupler) end)
+            if ran and climbing == true then return true end
+        end
+    end
+    return false
+end
+
+local function OnHandCoupled(hand)
+    return function(Context)
+        if not BelongsToPlayer(Get(Context)) then return end
+        ExecuteInGameThreadWithDelay(50, function()
+            local ran, err = pcall(function()
+                if not IsHandClimbing(hand) then return end
+                if Throttled("Climb" .. hand, 150) then return end
+                HandEffect("ClimbGrab", hand)
+            end)
+            if not ran then LogOnce("Climb check failed: " .. tostring(err)) end
+        end)
+    end
+end
+
+-- ─── Hook list ────────────────────────────────────────────────────────────────
+-- Each hook is registered as soon as its class is loaded.
+
+local PAWN    = "/Game/AtlasProto/Blueprints/Character/Pawn/"
+local WEAPONS = "/Game/AtlasProto/Blueprints/Weapons/"
+
+local HOOKS = {
+    -- Player health
+    { "/Script/Atlas.AtlasDamageableComponent:TakingPointDamage",                       OnPointDamage },
+    { "/Script/Atlas.AtlasDamageableComponent:TakingRadialDamage",                      OnRadialDamage },
+    { "/Script/Atlas.AtlasDamageableComponent:TakingDamage",                            OnAnyDamage },
+    { "/Script/Atlas.AtlasPawn:OnDeath",                                                OnDeath },
+    { WEAPONS .. "Tools/Injector/BP_Injector.BP_Injector_C:BP_ApplyInjectorEffects",    OnInjectorUsed },
+
+    -- Explosions
+    { WEAPONS .. "Grenades/BP_GrenadePayload_Explosive.BP_GrenadePayload_Explosive_C:Explode", OnExplode },
+    { WEAPONS .. "Bow/BP_Arrow_Explosive.BP_Arrow_Explosive_C:Explode",                 OnExplode },
+    { WEAPONS .. "Projectiles/BP_AtlasProjectile_GrenadeLauncher.BP_AtlasProjectile_GrenadeLauncher_C:Apply Damage", OnLauncherGrenadeHit },
+
+    -- Guns
+    { "/Script/AtlasGameplay.AtlasGun:Fire",                                            OnGunFired },
+    { WEAPONS .. "Guns/BP_AtlasGun_Handgun.BP_AtlasGun_Handgun_C:Fire",                 OnGunFired },
+    { WEAPONS .. "Guns/BP_AtlasGun_Shotgun_Large.BP_AtlasGun_Shotgun_Large_C:Fire",     OnGunFired },
+    { WEAPONS .. "Guns/BP_AtlasGun_GrenadeLauncher.BP_AtlasGun_GrenadeLauncher_C:Fire", OnGunFired },
+
+    -- Bow
+    { "/Script/AtlasGameplay.AtlasBow:OnBowGrabbed",                                    OnBowGrabbed },
+    { "/Script/AtlasGameplay.AtlasBow:OnBowReleased",                                   OnBowReleased },
+    { "/Script/AtlasGameplay.AtlasBow:OnBowStringReleased",                             BowShot },
+    { WEAPONS .. "Bow/BP_Arrow_Base.BP_Arrow_Base_C:On Arrow Fired",                    BowShot },
+
+    -- Shield
+    { WEAPONS .. "Shield/BP_AtlasShield.BP_AtlasShield_C:OnHandleGrabbed",              OnShieldGrabbed },
+    { WEAPONS .. "Shield/BP_AtlasShield.BP_AtlasShield_C:SetNewShieldState",            OnShieldState },
+    { WEAPONS .. "Shield/BP_AtlasShield.BP_AtlasShield_C:OnShieldTakeAnyDamage",        OnShieldDamage },
+    { WEAPONS .. "Shield/BP_AtlasShield.BP_AtlasShield_C:SetShieldBashCooldown",        OnShieldBash },
+
+    -- Movement
+    { PAWN .. "BP_AtlasMovementComponent.BP_AtlasMovementComponent_C:Jump",             OnJump },
+    { PAWN .. "BP_AtlasFallDamage.BP_AtlasFallDamage_C:OnOwnerLanded",                  OnLanded },
+    { PAWN .. "BP_AtlasMovementComponent.BP_AtlasMovementComponent_C:SetPropulsionStateAndDirection", OnPropulsion },
+    { PAWN .. "BP_AtlasGrapplingArm.BP_AtlasGrapplingArm_C:GrappleTarget",              OnGrapple },
+    { "/Script/Atlas.AtlasPawn:OnLeftHandCoupled",                                      OnHandCoupled("Left") },
+    { "/Script/Atlas.AtlasPawn:OnRightHandCoupled",                                     OnHandCoupled("Right") },
+}
+
+-- ─── Deferred hook registration ───────────────────────────────────────────────
+-- Nothing is hooked at startup. A poll loop waits until the player exists, then
+-- registers every hook whose class is loaded. Classes that load later are picked
+-- up on a later pass. If a class gets reloaded at a new address, its hooks are
+-- registered again on the new class.
+
+local registered = {}   -- path -> class address
+local failed     = {}   -- path -> class address at the time registration failed
+
+local function ObjectAddress(obj)
+    local ran, addr = pcall(function() return obj:GetAddress() end)
+    if ran and addr ~= nil then return addr end
+    return 1   -- unknown: treat the class as unchanged
+end
+
+-- Errors in a callback are logged once. Never returns a value, because UE4SS
+-- would use it as the return value of the hooked function.
+local function Safe(path, callback)
+    return function(...)
+        local ran, err = pcall(callback, ...)
+        if not ran then LogOnce("Error in hook " .. path .. ": " .. tostring(err)) end
+    end
+end
+
+local function RegisterAvailableHooks()
+    local added = 0
+    for _, entry in ipairs(HOOKS) do
+        local path, callback = entry[1], entry[2]
+        local cls = StaticFindObject(path:match("^(.-):"))
+        if IsValid(cls) then
+            local addr = ObjectAddress(cls)
+            if registered[path] ~= addr and failed[path] ~= addr then
+                local ran, err = pcall(RegisterHook, path, Safe(path, callback))
+                if ran then
+                    registered[path] = addr
+                    failed[path] = nil
+                    added = added + 1
+                    Debug("Hooked %s", path)
+                else
+                    failed[path] = addr
+                    Log("Hook failed: " .. path .. " (" .. tostring(err) .. ")")
+                end
+            end
+        end
+    end
+    if added > 0 then
+        local total = 0
+        for _ in pairs(registered) do total = total + 1 end
+        Log("Registered " .. added .. " new hooks (" .. total .. "/" .. #HOOKS .. " active).")
+    end
+end
+
+local function UpdatePlayer()
+    if Player() ~= nil then return true end
+
+    local player = FindFirstOf("BP_AtlasPlayer_C")
+    local path = IsValid(player) and PathOf(player) or nil
+    if path == playerPath then return path ~= nil end
+
+    playerPath = path
+    bowPath, bowHand, bowDraw, bowStep = nil, nil, 0, 0
+    shieldHand, shieldState, shieldAway = nil, nil, false
+    propelled = false
+    damageBurst = nil
+    climbModePaths = {}
+    if path == nil then
+        Debug("Player gone, waiting for the next one.")
+        return false
+    end
+    Debug("Player found: %s", path)
+    return true
+end
+
+local function PollTick()
+    if not UpdatePlayer() then return end
+    RegisterAvailableHooks()
+    if #climbModePaths == 0 or not IsValid(StaticFindObject(climbModePaths[1])) then FindClimbModes() end
+end
+
+-- ─── Low-health heartbeat ─────────────────────────────────────────────────────
+
+local function HeartbeatTick()
+    local player = Player()
+    -- The pause menu takes the controller away from the player pawn
+    if player == nil or Prop(player, "Controller") == nil then return end
+    local health = Prop(player, "AtlasDamageableComponentReference")
+    if health == nil or health.IsDead == true then return end
+    local alpha = health:GetCurrentHealthAlpha()
+    if type(alpha) == "number" and alpha > 0 and alpha < LOW_HEALTH then
+        Effect("HeartBeat")
+    end
+end
+
+-- ─── Loops ────────────────────────────────────────────────────────────────────
+
+local function Loop(name, intervalMs, tick)
+    LoopInGameThreadWithDelay(intervalMs, function()
+        local ran, err = pcall(tick)
+        if not ran then LogOnce(name .. " failed: " .. tostring(err)) end
+    end)
+end
+
+Loop("Poll",      POLL_INTERVAL_MS, PollTick)
+Loop("Heartbeat", HEARTBEAT_MS,     HeartbeatTick)
+Loop("Bow",       BOW_TICK_MS,      BowTick)
+
+Log("Version " .. MOD_VERSION .. " loaded" .. (DEBUG and " (debug logging on)" or "") .. ", waiting for the player...")
