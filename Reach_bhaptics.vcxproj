@@ -33,6 +33,7 @@
     <None Include="build\deploy.ps1" />
     <None Include="Install.bat" />
     <None Include="README.md" />
+    <None Include="README_build.md" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
 </Project>

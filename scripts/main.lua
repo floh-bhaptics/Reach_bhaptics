@@ -11,9 +11,9 @@
 local APP_ID  = "6b228571ade9ab1d426bf819"
 local API_KEY = "FmV0md0OESPjUpwt3TCT"
 
-local MOD_VERSION = "0.1.1"   -- keep in sync with the release tag (v0.1.1)
+local MOD_VERSION = "1.0.0"   -- keep in sync with the release tag (v1.0.0)
 local MOD_TAG     = "[Reach_bhaptics] "
-local DEBUG       = true      -- true: log every hook registration and every effect. Set to false for a release!
+local DEBUG       = false     -- true: log every hook registration and every effect. Keep it false in a release!
 
 -- ─── Tuning ───────────────────────────────────────────────────────────────────
 
@@ -106,24 +106,6 @@ end
 
 -- ─── Connect to bHaptics Player ───────────────────────────────────────────────
 
--- Every event that the mod plays
-local EVENTS = {
-    "HeartBeat", "BulletHit", "ExplosionHit", "Impact", "ExplosionNearby", "Death", "Heal",
-    "Recoil_L", "Recoil_R", "BowDraw_L", "BowDraw_R", "BowRelease_L", "BowRelease_R",
-    "ShieldBlock_L", "ShieldBlock_R", "ShieldBash_L", "ShieldBash_R",
-    "ShieldThrow_L", "ShieldThrow_R", "ShieldCatch_L", "ShieldCatch_R",
-    "Grapple_L", "Grapple_R", "ClimbGrab_L", "ClimbGrab_R", "Jump", "Land", "Propel",
-}
-
--- Debug only: the SDK doesn't report an error for an unknown event, so list the
--- pattern length it knows for each one. An event without a length is missing.
-local function LogEvents()
-    for _, name in ipairs(EVENTS) do
-        local ran, ms = pcall(bhaptics.get_event_time, name)
-        Log(string.format("Event %-16s %s ms", name:lower(), ran and tostring(ms) or "?"))
-    end
-end
-
 local function Connect()
     local initOk, initErr = bhaptics.registry_and_init(API_KEY, APP_ID, "{}")
     if not initOk then
@@ -132,7 +114,6 @@ local function Connect()
     end
     Log("Connected.")
     ExecuteInGameThreadWithDelay(500, function() Effect("HeartBeat") end)
-    if DEBUG then ExecuteInGameThreadWithDelay(5000, LogEvents) end
 end
 
 if bhaptics.is_player_installed() and not bhaptics.is_player_running() then
@@ -400,7 +381,7 @@ local function OnRadialDamage(Context, DamagedActor, Damage, DamageType, Origin)
     DamageEffect("ExplosionHit", Get(Context), damage, VestAngleTo(ToVector(Get(Origin))))
 end
 
--- Everything else: melee, falling, ... Also called a second time for every shot
+-- Everything else: melee, falling, most boss attacks, ... Also called a second time for every shot
 -- and explosion, right after the two functions above.
 local function OnAnyDamage(Context, DamagedActor, Damage, DamageType, InstigatedBy, DamageCauser)
     local damage = Get(Damage)
@@ -488,6 +469,7 @@ local bowPath  = nil     -- bow in the player's hand
 local bowHand  = nil
 local bowDraw  = 0       -- 0..1
 local bowStep  = 0       -- last BowDraw step that was played
+local bowSnap  = nil     -- time of the last shot, while the string is still snapping back
 
 local function ReadDraw()
     if bowPath == nil then return nil end
@@ -518,7 +500,7 @@ local function BowShot()
     if Throttled("BowShot", 300) then return end
     Debug("Bow shot at %.2f draw", draw)
     HandEffect("BowRelease", bowHand, 0.4 + 0.6 * draw)
-    bowDraw, bowStep = 0, 0
+    bowDraw, bowStep, bowSnap = 0, 0, NowMs()
 end
 
 local function BowTick()
@@ -527,6 +509,11 @@ local function BowTick()
     if draw == nil then
         if not IsValid(StaticFindObject(bowPath)) then bowPath, bowHand = nil, nil end
         return
+    end
+    -- After a shot the string takes a moment to snap back: that's not a new draw
+    if bowSnap ~= nil then
+        if draw >= BOW_DRAW_STEP and NowMs() - bowSnap < 300 then return end
+        bowSnap = nil
     end
     bowDraw = draw
     local step = math.floor(draw / BOW_DRAW_STEP + 0.001)
@@ -722,28 +709,6 @@ local HOOKS = {
     { "/Script/Atlas.AtlasPawn:OnLeftHandCoupled",                                      OnHandCoupled("Left") },
     { "/Script/Atlas.AtlasPawn:OnRightHandCoupled",                                     OnHandCoupled("Right") },
 }
-
--- Debug only: functions that are just written to the log, to find out when the
--- game calls them and whether one of them suits an effect better.
-local PROBES = {
-    PAWN .. "BP_AtlasGrapplingArm.BP_AtlasGrapplingArm_C:OnGrabPressed",
-    PAWN .. "BP_AtlasGrapplingArm.BP_AtlasGrapplingArm_C:AttachDroneToTarget",
-    PAWN .. "BP_AtlasGrapplingArm.BP_AtlasGrapplingArm_C:PlayGrappleAttachAudio",
-    PAWN .. "BP_AtlasGrapplingArm.BP_AtlasGrapplingArm_C:StopZippingPlayer",
-    PAWN .. "BP_MovementMode_Climbing.BP_MovementMode_Climbing_C:StartFlingThrust",
-    PAWN .. "BP_PlayerPropulsionComponent.BP_PlayerPropulsionComponent_C:PropelPlayer",
-    WEAPONS .. "Tools/Injector/BP_Injector.BP_Injector_C:TryInject",
-    WEAPONS .. "Tools/Injector/BP_Injector.BP_Injector_C:PlayInjectionAudio",
-}
-if DEBUG then
-    for _, path in ipairs(PROBES) do
-        local name = path:match("([^.]+)$")
-        HOOKS[#HOOKS + 1] = { path, function(Context)
-            if Throttled("Probe " .. name, 250) then return end
-            Debug("Probe %s (%s)", name, tostring((PathOf(Get(Context)) or "?"):match("([^.]+)$")))
-        end }
-    end
-end
 
 -- ─── Deferred hook registration ───────────────────────────────────────────────
 -- Nothing is hooked at startup. A poll loop waits until the player exists, then
