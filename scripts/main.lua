@@ -443,8 +443,7 @@ local function OnGunFired(Context)
 
     for _, hand in ipairs(hands) do
         local factor = (mainHand == nil or hand == mainHand) and 1 or RECOIL_OFF_HAND
-        HandEffect("RecoilArm",  hand, intensity * factor)
-        HandEffect("RecoilVest", hand, intensity * factor)
+        HandEffect("Recoil", hand, intensity * factor)
     end
 end
 

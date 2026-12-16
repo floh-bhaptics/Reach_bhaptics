@@ -63,8 +63,7 @@ Launch the game normally. If your suit plays a short heartbeat shortly after the
 | `explosionnearby` | Explosion within 25 m | 1.0 – 0.3 by distance | – |
 | `death` | Player dies | 1.0 | – |
 | `heal` | Injector used | 1.0 | – |
-| `recoilarm_l`, `recoilarm_r` | Gun fired | 0.7 handgun, 1.0 shotgun / launcher, × 0.6 supporting hand | – |
-| `recoilvest_l`, `recoilvest_r` | Gun fired (together with `recoilarm`) | same | – |
+| `recoil_l`, `recoil_r` | Gun fired | 0.7 handgun, 1.0 shotgun / launcher, × 0.6 supporting hand | – |
 | `bowdraw_l`, `bowdraw_r` | Every 10 % of bow draw, hand on the string | 0.2 – 1.0 by draw | – |
 | `bowrelease_l`, `bowrelease_r` | Arrow shot, hand on the bow | 0.4 – 1.0 by draw | – |
 | `shieldblock_l`, `shieldblock_r` | Held shield is hit | 1.0 | – |
