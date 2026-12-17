@@ -13,7 +13,7 @@ local API_KEY = "FmV0md0OESPjUpwt3TCT"
 
 local MOD_VERSION = "1.1.0"   -- keep in sync with the release tag (v1.1.0)
 local MOD_TAG     = "[Reach_bhaptics] "
-local DEBUG       = true      -- true: log every hook registration and every effect. Keep it false in a release!
+local DEBUG       = false      -- true: log every hook registration and every effect. Keep it false in a release!
 
 -- ─── Tuning ───────────────────────────────────────────────────────────────────
 
