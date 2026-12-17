@@ -18,15 +18,23 @@ Information for developers. To install the mod, see [README.md](README.md).
 | `recoil_l`, `recoil_r` | Gun fired | 0.7 handgun, 1.0 shotgun / launcher, × 0.6 supporting hand | – |
 | `bowdraw_l`, `bowdraw_r` | Every 10 % of bow draw, hand on the string | 0.2 – 1.0 by draw | – |
 | `bowrelease_l`, `bowrelease_r` | Arrow shot, hand on the bow | 0.4 – 1.0 by draw | – |
+| `bowunholster_l`, `bowunholster_r` | Bow taken from the back, hand on the bow | 1.0 | – |
+| `bowholster_l`, `bowholster_r` | Bow let go, flies to the back | 1.0 | – |
+| `arrowswitch_l`, `arrowswitch_r` | Other arrow type selected, hand that isn't holding the bow | 1.0 | – |
 | `shieldblock_l`, `shieldblock_r` | Held shield is hit | 1.0 | – |
 | `shieldbash_l`, `shieldbash_r` | Shield bash | 1.0 | – |
 | `shieldthrow_l`, `shieldthrow_r` | Shield thrown | 1.0 | – |
 | `shieldcatch_l`, `shieldcatch_r` | Shield caught, or equipped | 1.0 caught or returned, 0.5 equipped | – |
+| `grapplelock_l`, `grapplelock_r` | Grapple locked on to a point | 1.0 | – |
 | `grapple_l`, `grapple_r` | Grapple fired | 1.0 | – |
 | `climbgrab_l`, `climbgrab_r` | Hand grabs a climbable surface | 1.0 | – |
+| `mantle` | Pulling yourself up at a ledge | 1.0 | – |
+| `crouch`, `uncrouch` | Crouching down, standing up again | 1.0 | – |
 | `jump` | Jump | 1.0 | – |
 | `land` | Landing faster than 250 cm/s | 1.0 | – |
 | `propel` | Launched by a jump pad or boosted by the magnetic gloves | 1.0 | – |
+| `upgrade` | Upgrade received (not in the first 10 s of a level, when the game restores the ones you own) | 1.0 | – |
+| `noticed` | An enemy becomes aware of you while no other enemy was, at most every 3 s | 1.0 | – |
 
 Directional patterns should be drawn on the **front** of the vest; the mod rotates them.
 

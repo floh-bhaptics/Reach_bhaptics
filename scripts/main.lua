@@ -11,9 +11,9 @@
 local APP_ID  = "6b228571ade9ab1d426bf819"
 local API_KEY = "FmV0md0OESPjUpwt3TCT"
 
-local MOD_VERSION = "1.0.0"   -- keep in sync with the release tag (v1.0.0)
+local MOD_VERSION = "1.1.0"   -- keep in sync with the release tag (v1.1.0)
 local MOD_TAG     = "[Reach_bhaptics] "
-local DEBUG       = false     -- true: log every hook registration and every effect. Keep it false in a release!
+local DEBUG       = true      -- true: log every hook registration and every effect. Keep it false in a release!
 
 -- ─── Tuning ───────────────────────────────────────────────────────────────────
 
@@ -39,6 +39,11 @@ local LAND_MIN_SPEED = 250    -- slower landings are ignored (steps, small ledge
 local BOW_TICK_MS      = 50
 local BOW_DRAW_STEP    = 0.1    -- one BowDraw pulse each time the string moves this much further
 local BOW_SHOT_MIN     = 0.25   -- letting go of the string below this draw is not a shot
+local BOW_SWAP_MS      = 100    -- bow back in a hand within this time: changed hands, not holstered
+
+local CROUCH_TICK_MS   = 100
+local UPGRADE_QUIET_MS = 10000  -- after a level has loaded: the game hands out the upgrades you already own
+local NOTICED_PAUSE_MS = 3000   -- at most one "noticed" effect in this time
 
 -- Recoil intensity per weapon (matched against the class name)
 local RECOIL = {
@@ -212,7 +217,8 @@ end
 -- stale object reference can crash the game after a level change.
 
 local HANDS = { "Left", "Right" }
-local playerPath = nil
+local playerPath  = nil
+local playerSince = 0       -- time the current player pawn was found
 
 local function Player()
     if playerPath == nil then return nil end
@@ -469,6 +475,7 @@ local bowPath  = nil     -- bow in the player's hand
 local bowHand  = nil
 local bowDraw  = 0       -- 0..1
 local bowStep  = 0       -- last BowDraw step that was played
+local bowLetGo = -10000  -- time the bow was last let go
 local bowSnap  = nil     -- time of the last shot, while the string is still snapping back
 
 local function ReadDraw()
@@ -484,13 +491,45 @@ end
 local function OnBowGrabbed(Context, Coupler, Other)
     local hand = HandOfCoupler(Get(Other)) or HandOfCoupler(Get(Coupler))
     if hand == nil then return end
+    local changedHands = bowPath ~= nil or NowMs() - bowLetGo < BOW_SWAP_MS
     bowPath, bowHand, bowDraw, bowStep = PathOf(Get(Context)), hand, 0, 0
-    Debug("Bow in %s hand", hand)
+    Debug("Bow in %s hand%s", hand, changedHands and " (changed hands)" or "")
+    if changedHands or IsDead() then return end
+    HandEffect("BowUnholster", hand)
 end
 
+-- A bow that is let go always flies to the player's back
 local function OnBowReleased(Context)
-    if PathOf(Get(Context)) ~= bowPath then return end
+    if bowPath == nil or PathOf(Get(Context)) ~= bowPath then return end
+    local hand = bowHand
     bowPath, bowHand, bowDraw, bowStep = nil, nil, 0, 0
+    bowLetGo = NowMs()
+    ExecuteInGameThreadWithDelay(BOW_SWAP_MS, function()
+        if bowPath ~= nil or Player() == nil or IsDead() then return end
+        HandEffect("BowHolster", hand)
+    end)
+end
+
+-- Another arrow type: either cycled, or a special arrow picked from the ones
+-- that show up around the bow. Plays on the hand that isn't holding the bow.
+local function ArrowSwitch(source)
+    if bowPath == nil then return end
+    Debug("Arrow type switched (%s)", source)
+    if Throttled("ArrowSwitch", 250) then return end
+    HandEffect("ArrowSwitch", OtherHand(bowHand))
+end
+
+local function OnArrowTypeCycled(Context)
+    if BelongsToPlayer(Get(Context)) then ArrowSwitch("cycled") end
+end
+
+local function OnSpecialArrowGrabbed(Context)
+    if BelongsToPlayer(Get(Context)) then ArrowSwitch("special arrow grabbed") end
+end
+
+-- Log only: the sounds of the arrow selection (shown, hidden, selected)
+local function OnArrowSelectionSound(Context, AkEvent)
+    if DEBUG then Debug("Arrow selection sound %s", tostring(PathOf(Get(AkEvent)))) end
 end
 
 local function BowShot()
@@ -621,6 +660,48 @@ local function OnGrapple(Context)
     HandEffect("Grapple", hand)
 end
 
+-- The grapple has locked on to a point (about a second before it can pull)
+local function OnGrappleLock(Context)
+    local arm = Get(Context)
+    if not BelongsToPlayer(arm) then return end
+    local hand = HandOfCoupler(Prop(arm, "ActiveHandCoupler"))
+        or (PathOf(arm):match("GrapplingArm_R$") and "Right" or "Left")
+    if Throttled("GrappleLock" .. hand, 300) then return end
+    HandEffect("GrappleLock", hand)
+end
+
+-- Pulling yourself up at a ledge. The player's voice component is told about
+-- every change of the movement mode and keeps a flag for each of them.
+local MANTLING_BIT = 8     -- 1 << ECustomMovementModeBits::Mantling
+local mantling = false
+local function OnMovementModeChanged(Context, NewState, PreviousState)
+    local voice = Get(Context)
+    if not BelongsToPlayer(voice) then return end
+    local state = Get(NewState)
+    local ran, flag = pcall(function() return voice.bMantling end)
+    local now = (ran and flag == true) or (type(state) == "number" and state & MANTLING_BIT ~= 0)
+    Debug("Movement mode %s -> %s%s", tostring(Get(PreviousState)), tostring(state), now and " (mantling)" or "")
+    if now and not mantling and not Throttled("Mantle", 400) then Effect("Mantle") end
+    mantling = now
+end
+
+-- Crouching, with the button or (if the game counts it) by ducking. There are
+-- several ways in and out, so this looks at the state instead of hooking them.
+local crouched = nil       -- nil = not known yet
+local function CrouchTick()
+    local movement = Movement()
+    if movement == nil then return end
+    local ran, button, crouching = pcall(function() return movement.bButtonCrouch, movement.bIsCrouching end)
+    if not ran then return end
+    local now = button == true or crouching == true
+    if now == crouched then return end
+    local first = crouched == nil
+    crouched = now
+    Debug("Crouched: %s (button %s, game %s)", tostring(now), tostring(button), tostring(crouching))
+    if first or IsDead() then return end
+    Effect(now and "Crouch" or "UnCrouch")
+end
+
 -- Climbing: a hand that couples to something holds either an object or a
 -- climbable surface. The climbing movement modes know which, one moment later.
 
@@ -655,6 +736,11 @@ local function OnHandCoupled(hand)
         if not BelongsToPlayer(Get(Context)) then return end
         ExecuteInGameThreadWithDelay(50, function()
             local ran, err = pcall(function()
+                if DEBUG then
+                    for _, partner in ipairs(Partners(HandCoupler(hand))) do
+                        Debug("%s hand holds %s", hand, tostring(PathOf(partner)))
+                    end
+                end
                 if not IsHandClimbing(hand) then return end
                 if Throttled("Climb" .. hand, 150) then return end
                 HandEffect("ClimbGrab", hand)
@@ -662,6 +748,38 @@ local function OnHandCoupled(hand)
             if not ran then LogOnce("Climb check failed: " .. tostring(err)) end
         end)
     end
+end
+
+-- ─── Upgrades ─────────────────────────────────────────────────────────────────
+
+local function OnUpgrade(source)
+    return function(Context, Upgrades, Added)
+        if not BelongsToPlayer(Get(Context)) then return end
+        local since = NowMs() - playerSince
+        Debug("Upgrade (%s): added %s, %.1f s after the level start", source, tostring(Get(Added)), since / 1000)
+        if Get(Added) ~= true or since < UPGRADE_QUIET_MS then return end
+        if Throttled("Upgrade", 3000) then return end
+        Effect("Upgrade")
+    end
+end
+
+-- ─── Enemies ──────────────────────────────────────────────────────────────────
+
+-- The player's voice component follows the highest alertness of all enemies, from
+-- 0 (nobody knows about the player) to 1 (combat). It gasps on the same event.
+local function OnAggroUpdated(Context, Previous, Current)
+    if not BelongsToPlayer(Get(Context)) then return end
+    local previous, current = Get(Previous), Get(Current)
+    if type(previous) ~= "number" or type(current) ~= "number" then return end
+    Debug("Highest enemy alertness %.2f -> %.2f", previous, current)
+    if previous > 0.001 or current <= 0.001 or IsDead() then return end
+    if Throttled("Noticed", NOTICED_PAUSE_MS) then return end
+    Effect("Noticed")
+end
+
+-- Log only: the flash of the detection marker when an enemy goes into combat
+local function OnCombatFlash()
+    Debug("Detection marker flashes")
 end
 
 -- ─── Hook list ────────────────────────────────────────────────────────────────
@@ -695,6 +813,10 @@ local HOOKS = {
     { "/Script/AtlasGameplay.AtlasBow:OnBowStringReleased",                             BowShot },
     { WEAPONS .. "Bow/BP_Arrow_Base.BP_Arrow_Base_C:On Arrow Fired",                    BowShot },
 
+    { WEAPONS .. "Equip/BP_AtlasEquip_Bow.BP_AtlasEquip_Bow_C:CycleArrowTypes",         OnArrowTypeCycled },
+    { WEAPONS .. "Bow/BP_AtlasSpecialArrowSelection.BP_AtlasSpecialArrowSelection_C:OnArrowGrabbed", OnSpecialArrowGrabbed },
+    { WEAPONS .. "Bow/BP_AtlasSpecialArrowSelection.BP_AtlasSpecialArrowSelection_C:PostAkEventOnBow", OnArrowSelectionSound },
+
     -- Shield
     { WEAPONS .. "Shield/BP_AtlasShield.BP_AtlasShield_C:OnHandleGrabbed",              OnShieldGrabbed },
     { WEAPONS .. "Shield/BP_AtlasShield.BP_AtlasShield_C:SetNewShieldState",            OnShieldState },
@@ -706,8 +828,18 @@ local HOOKS = {
     { PAWN .. "BP_AtlasFallDamage.BP_AtlasFallDamage_C:OnOwnerLanded",                  OnLanded },
     { PAWN .. "BP_AtlasMovementComponent.BP_AtlasMovementComponent_C:SetPropulsionStateAndDirection", OnPropulsion },
     { PAWN .. "BP_AtlasGrapplingArm.BP_AtlasGrapplingArm_C:GrappleTarget",              OnGrapple },
+    { PAWN .. "BP_AtlasGrapplingArm.BP_AtlasGrapplingArm_C:PlayGrappleAttachAudio",     OnGrappleLock },
+    { "/Game/AtlasProto/Blueprints/Audio/BPC_CharacterVocalization.BPC_CharacterVocalization_C:OnMovementChanged", OnMovementModeChanged },
     { "/Script/Atlas.AtlasPawn:OnLeftHandCoupled",                                      OnHandCoupled("Left") },
     { "/Script/Atlas.AtlasPawn:OnRightHandCoupled",                                     OnHandCoupled("Right") },
+
+    -- Upgrades
+    { PAWN .. "BP_AtlasPlayer.BP_AtlasPlayer_C:UpgradesReceived",                       OnUpgrade("player") },
+    { "/Game/AtlasProto/Blueprints/UI/BPC_GauntletUI.BPC_GauntletUI_C:UpgradeRecieved", OnUpgrade("gauntlet") },
+
+    -- Enemies
+    { "/Game/AtlasProto/Blueprints/Audio/BPC_CharacterVocalization.BPC_CharacterVocalization_C:OnAggroUpdated", OnAggroUpdated },
+    { "/Game/AtlasProto/Blueprints/UI/WBP_UnifiedHUD.WBP_UnifiedHUD_C:PlayCombatIndicatorFlash", OnCombatFlash },
 }
 
 -- ─── Deferred hook registration ───────────────────────────────────────────────
@@ -771,10 +903,10 @@ local function UpdatePlayer()
     local path = IsValid(player) and PathOf(player) or nil
     if path == playerPath then return path ~= nil end
 
-    playerPath = path
+    playerPath, playerSince = path, NowMs()
     bowPath, bowHand, bowDraw, bowStep = nil, nil, 0, 0
     shieldHand, shieldState, shieldAway = nil, nil, false
-    propelled = false
+    propelled, mantling, crouched = false, false, nil
     damageBurst = nil
     climbModePaths = {}
     if path == nil then
@@ -817,5 +949,6 @@ end
 Loop("Poll",      POLL_INTERVAL_MS, PollTick)
 Loop("Heartbeat", HEARTBEAT_MS,     HeartbeatTick)
 Loop("Bow",       BOW_TICK_MS,      BowTick)
+Loop("Crouch",    CROUCH_TICK_MS,   CrouchTick)
 
 Log("Version " .. MOD_VERSION .. " loaded" .. (DEBUG and " (debug logging on)" or "") .. ", waiting for the player...")
