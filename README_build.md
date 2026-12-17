@@ -34,7 +34,7 @@ Information for developers. To install the mod, see [README.md](README.md).
 | `land` | Landing faster than 250 cm/s | 1.0 | – |
 | `propel` | Launched by a jump pad or boosted by the magnetic gloves | 1.0 | – |
 | `pick_l`, `pick_r` | Mushroom plucked from its branch, bug picked up | 1.0 | – |
-| `squish_l`, `squish_r` | Bug squished in the hand | 1.0 | – |
+| `squish_l`, `squish_r` | Bug squished in the hand and added to the arrows | 1.0 | – |
 | `upgrade` | Upgrade received (not in the first 10 s of a level, when the game restores the ones you own) | 1.0 | – |
 | `noticed` | An enemy becomes aware of you while no other enemy was, at most every 3 s | 1.0 | – |
 

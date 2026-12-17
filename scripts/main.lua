@@ -41,14 +41,18 @@ local BOW_DRAW_STEP    = 0.1    -- one BowDraw pulse each time the string moves 
 local BOW_SHOT_MIN     = 0.25   -- letting go of the string below this draw is not a shot
 local BOW_SWAP_MS      = 100    -- bow back in a hand within this time: changed hands, not holstered
 
+local SHIELD_READY_MS  = 150    -- bashes this soon after taking the shield are not real ones
+
 local HAND_TICK_MS     = 50
-local PLUCK_DISTANCE   = 12     -- cm: a mushroom or bug that moved this far with the hand has come off
-local SQUISH_GRACE_MS  = 1000   -- a bug is squished up to this long after the hand let go of it
+local PLUCK_DISTANCE   = 12     -- cm: a mushroom that moved this far with the hand has come off its branch
+local SQUISH_GRACE_MS  = 1000   -- still counts as held this long after the hand let go
 
 local CROUCH_TICK_MS   = 100
+local CROUCH_QUIET_MS  = 3000   -- after a level has loaded: the game often starts with the player ducked
 local CLIMB_CROUCH_MS  = 1000   -- the game ducks the player while climbing and shortly after: not a real crouch
 local MANTLE_HEIGHT    = 40     -- cm: pulled up at least this far during the climb
 local MANTLE_SPEED     = 300    -- cm/s: faster landings are falls
+local MANTLE_HEAD      = 50     -- cm: letting go with the head this far above the hand = going over the edge
 local MANTLE_AFTER_MS  = 800    -- landing this soon after letting go still counts
 local UPGRADE_QUIET_MS = 10000  -- after a level has loaded: the game hands out the upgrades you already own
 local NOTICED_PAUSE_MS = 3000   -- at most one "noticed" effect in this time
@@ -190,6 +194,12 @@ end
 local function ActorLocation(actor)
     if not IsValid(actor) then return nil end
     local ran, location = pcall(function() return actor:K2_GetActorLocation() end)
+    return ran and ToVector(location) or nil
+end
+
+local function ComponentLocation(component)
+    if not IsValid(component) then return nil end
+    local ran, location = pcall(function() return component:K2_GetComponentLocation() end)
     return ran and ToVector(location) or nil
 end
 
@@ -579,6 +589,7 @@ local SHIELD_HELD, SHIELD_THROWN, SHIELD_STUCK, SHIELD_RECALLING, SHIELD_STOWED 
 
 local shieldHand  = nil      -- last hand on the shield
 local shieldState = nil
+local shieldHeldAt = -10000  -- time the shield last came into the hand
 local shieldAway  = false    -- thrown and not caught yet
 
 local function OnShieldGrabbed(Context, Coupler, Other)
@@ -592,6 +603,7 @@ end
 
 local function OnShieldState(Context, NewState)
     local state = Get(NewState)
+    if state == SHIELD_HELD then shieldHeldAt = NowMs() end
     if type(state) ~= "number" or state == shieldState then return end
     local previous = shieldState
     Debug("Shield state %s -> %d", tostring(previous), state)
@@ -624,10 +636,22 @@ local function OnShieldDamage(Context, DamagedActor, Damage)
     for _, hand in ipairs(hands) do HandEffect("ShieldBlock", hand) end
 end
 
-local function OnShieldBash(Context)
-    local hands = HandsHolding(Get(Context))
-    if #hands == 0 or Throttled("ShieldBash", 200) then return end
-    for _, hand in ipairs(hands) do HandEffect("ShieldBash", hand) end
+-- Called for a bash by two different functions. The cooldown is also started each
+-- time the shield comes into the hand, which is not a bash.
+local function ShieldBash(source)
+    if shieldState ~= SHIELD_HELD or IsDead() then return end
+    if NowMs() - shieldHeldAt < SHIELD_READY_MS then return end
+    Debug("Shield bash (%s)", source)
+    if Throttled("ShieldBash", 300) then return end
+    HandEffect("ShieldBash", shieldHand)
+end
+
+local function OnShieldBashCooldown(Context)
+    if #HandsHolding(Get(Context)) > 0 then ShieldBash("cooldown") end
+end
+
+local function OnShieldBashVoice(Context)
+    if BelongsToPlayer(Get(Context)) then ShieldBash("voice") end
 end
 
 -- ─── Movement ─────────────────────────────────────────────────────────────────
@@ -645,11 +669,27 @@ local MANTLING_BIT  = 8
 local moveMode    = 0
 local lastClimb   = -10000      -- time the last climb (or grapple, ...) ended
 local climbStartZ = nil         -- height of the player at the start of the climb, nil after a pull-up
+local climbHand   = nil         -- hand that took the last hold
+local lastMantle  = -10000
 
 local function PlayMantle(reason)
     climbStartZ = nil
+    lastMantle = NowMs()
     Debug("Mantle: %s", reason)
     if not Throttled("Mantle", 500) then Effect("Mantle") end
+end
+
+-- The moment the last hand lets go. Above an edge, the player has pushed the hand
+-- down to about the hip by then. This is half a second earlier than the landing.
+local function GoingOver()
+    if climbStartZ == nil or climbHand == nil or IsDead() then return end
+    local movement, location = Movement(), ActorLocation(Player())
+    local head = movement and ComponentLocation(Prop(movement, "Headset"))
+    local hand = ComponentLocation(HandCoupler(climbHand))
+    if location == nil or head == nil or hand == nil then return end
+    local height, above = location.Z - climbStartZ, head.Z - hand.Z
+    Debug("Let go: climbed %.0f cm, head %.0f cm above the %s hand", height, above, climbHand)
+    if height >= MANTLE_HEIGHT and above >= MANTLE_HEAD then PlayMantle("going over the edge") end
 end
 
 local function OnMovementModeChanged(Context, NewState, PreviousState)
@@ -665,11 +705,14 @@ local function OnMovementModeChanged(Context, NewState, PreviousState)
     end
     Debug("Movement mode %s -> %d", tostring(Get(PreviousState)), state)
     if state & MANTLING_BIT ~= 0 and before & MANTLING_BIT == 0 then PlayMantle("game state") end
+    if state == 0 and before & CLIMBING_BITS ~= 0 then GoingOver() end
 end
 
 -- The game's own mantling state is rare: mostly you climb over the edge with
--- your hands. That is a soft landing at the end of a climb, higher than its start.
+-- your hands. If that wasn't noticed when letting go, it's a soft landing at the
+-- end of a climb, higher than its start.
 local function PulledUp(speed)
+    if speed <= MANTLE_SPEED and NowMs() - lastMantle < MANTLE_AFTER_MS + 200 then return true end
     if climbStartZ == nil or speed > MANTLE_SPEED then return false end
     if moveMode == 0 and NowMs() - lastClimb > MANTLE_AFTER_MS then return false end
     local location = ActorLocation(Player())
@@ -740,7 +783,8 @@ local function CrouchTick()
     Debug("Crouched: %s (button %s, game %s%s)", tostring(now), tostring(button), tostring(crouching),
         climbing and ", climbing" or "")
     if now then
-        crouchPlayed = not first and not IsDead() and (button == true or not climbing)
+        local loading = NowMs() - playerSince < CROUCH_QUIET_MS
+        crouchPlayed = not first and not IsDead() and (button == true or not (climbing or loading))
         if crouchPlayed then Effect("Crouch") end
     elseif crouchPlayed then
         crouchPlayed = false
@@ -777,94 +821,89 @@ local function IsHandClimbing(hand)
     return false
 end
 
-local function OnHandCoupled(hand)
-    return function(Context)
-        if not BelongsToPlayer(Get(Context)) then return end
-        ExecuteInGameThreadWithDelay(50, function()
-            local ran, err = pcall(function()
-                if DEBUG then
-                    for _, partner in ipairs(Partners(HandCoupler(hand))) do
-                        Debug("%s hand holds %s", hand, tostring(PathOf(partner)))
-                    end
-                end
-                if not IsHandClimbing(hand) then return end
-                if Throttled("Climb" .. hand, 150) then return end
-                HandEffect("ClimbGrab", hand)
-            end)
-            if not ran then LogOnce("Climb check failed: " .. tostring(err)) end
-        end)
-    end
-end
-
 -- ─── Mushrooms and bugs ───────────────────────────────────────────────────────
--- Both are "resources". Mushrooms resist until they have been pulled far enough
--- off their branch, bugs come along at once. Holding the trigger squishes a bug,
--- which adds it to the inventory.
+-- Recognized by the class name of what a hand takes hold of. A mushroom has to be
+-- pulled off its branch first. Holding the trigger squishes a bug, which adds it
+-- to the inventory. The game doesn't allow that while the inventory is full.
 
 local BUG_TYPES = { [7] = true, [8] = true, [9] = true, [10] = true }   -- EResourceType::BugResource0-3
-local heldResource = {}    -- hand -> { path, type, start, picked, released }
+local heldResource = {}    -- hand -> { path, coupler, bug, start, picked, collected, released }
 
 local function Pick(hand, reason)
-    local resource = heldResource[hand]
-    if resource == nil or resource.picked then return end
-    resource.picked = true
+    local held = heldResource[hand]
+    if held == nil or held.picked then return end
+    held.picked = true
     Debug("Picked with the %s hand (%s)", hand, reason)
     HandEffect("Pick", hand)
 end
 
-local function ResourceState(resource)
-    local ran, resists, pull, threshold = pcall(function()
-        return resource.bResistanceEnabled, resource.PullAmount, resource.PullThreshold
-    end)
-    if ran then return resists == true, pull, threshold end
-    return false, nil, nil
+-- Pull state of a mushroom, nil for everything the class doesn't have
+local function PullState(resource)
+    local resists, pull, threshold
+    pcall(function() resists = resource.bResistanceEnabled end)
+    pcall(function() pull = resource.PullAmount end)
+    pcall(function() threshold = resource.PullThreshold end)
+    if type(resists) ~= "boolean" then resists = nil end
+    return resists, type(pull) == "number" and pull or nil, type(threshold) == "number" and threshold or nil
 end
 
-local function OnResourceGrabbed(Context, Coupler, Other)
-    local resource = Get(Context)
-    local hand = HandOfCoupler(Get(Other)) or HandOfCoupler(Get(Coupler))
-    if hand == nil then return end
-    local ran, kind = pcall(function() return resource.ResourceType end)
-    local resists, pull, threshold = ResourceState(resource)
-    Debug("%s hand grabs resource type %s (resists %s, pull %s of %s): %s", hand, tostring(ran and kind or nil),
-        tostring(resists), tostring(pull), tostring(threshold), tostring(PathOf(resource)))
-    heldResource[hand] = { path = PathOf(resource), type = ran and kind or nil, start = ActorLocation(resource) }
-    if not resists then Pick(hand, "no resistance") end
-end
-
-local function OnResourceLetGo(Context)
-    local path = PathOf(Get(Context))
-    for _, hand in ipairs(HANDS) do
-        local resource = heldResource[hand]
-        if resource ~= nil and resource.path == path then
-            resource.released = resource.released or NowMs()
-            Debug("%s hand lets go of the resource", hand)
-        end
+-- Called with each thing a hand takes hold of
+local function ResourceGrabbed(hand, coupler)
+    local path = PathOf(coupler)
+    if path == nil then return end
+    local bug = path:find("CatchABug", 1, true) ~= nil
+    if not bug and not path:find("BP_Resource_", 1, true) then return end
+    local owner = path:match("^(.*)%.[^.]+$")
+    heldResource[hand] = { path = owner, coupler = path, bug = bug, start = ComponentLocation(coupler) }
+    if bug then
+        Pick(hand, "bug")
+    else
+        local resists, pull, threshold = PullState(StaticFindObject(owner))
+        heldResource[hand].resisted = resists
+        Debug("Mushroom grabbed (resists %s, pull %s of %s)", tostring(resists), tostring(pull), tostring(threshold))
     end
 end
 
--- Watches a mushroom that is still on its branch
+local function IsHolding(hand, couplerPath)
+    for _, partner in ipairs(Partners(HandCoupler(hand))) do
+        if PathOf(partner) == couplerPath then return true end
+    end
+    return false
+end
+
+local function WatchMushroom(hand, held)
+    if held.picked or held.released then return end
+    local resists, pull, threshold = PullState(StaticFindObject(held.path))
+    held.resisted = held.resisted or resists
+    local location, moved = ComponentLocation(StaticFindObject(held.coupler)), 0
+    if location ~= nil and held.start ~= nil then
+        local dx, dy, dz = location.X - held.start.X, location.Y - held.start.Y, location.Z - held.start.Z
+        moved = math.sqrt(dx * dx + dy * dy + dz * dz)
+    end
+    held.moved = math.max(held.moved or 0, moved)
+    held.pull  = math.max(held.pull or 0, pull or 0)
+    if held.resisted and not resists then
+        Pick(hand, "resistance gone")
+    elseif pull ~= nil and threshold ~= nil and threshold > 0 and pull >= threshold then
+        Pick(hand, "pulled far enough")
+    elseif moved > PLUCK_DISTANCE then
+        Pick(hand, string.format("moved %.0f cm", moved))
+    end
+end
+
 local function ResourceTick()
+    if next(heldResource) == nil or Player() == nil or IsDead() then return end
     for _, hand in ipairs(HANDS) do
         local held = heldResource[hand]
-        if held ~= nil and not held.picked and held.released == nil then
-            local resource = StaticFindObject(held.path)
-            if IsValid(resource) then
-                local resists, pull, threshold = ResourceState(resource)
-                local location, start = ActorLocation(resource), held.start
-                local moved = 0
-                if location ~= nil and start ~= nil then
-                    local dx, dy, dz = location.X - start.X, location.Y - start.Y, location.Z - start.Z
-                    moved = math.sqrt(dx * dx + dy * dy + dz * dz)
-                end
-                if not resists then
-                    Pick(hand, "resistance gone")
-                elseif type(pull) == "number" and type(threshold) == "number" and threshold > 0 and pull >= threshold then
-                    Pick(hand, "pulled far enough")
-                elseif moved > PLUCK_DISTANCE then
-                    Pick(hand, "moved")
-                end
+        if held ~= nil then
+            local exists = IsValid(StaticFindObject(held.path))
+            if held.released == nil and not (exists and IsHolding(hand, held.coupler)) then
+                held.released = NowMs()
+                Debug("%s hand lets go of the %s (still there %s, moved %.0f cm, pull %.2f)", hand,
+                    held.bug and "bug" or "mushroom", tostring(exists), held.moved or 0, held.pull or 0)
             end
+            if not held.bug then WatchMushroom(hand, held) end
+            if held.released ~= nil and NowMs() - held.released > SQUISH_GRACE_MS then heldResource[hand] = nil end
         end
     end
 end
@@ -874,11 +913,11 @@ end
 local function OnResourceCollected(Context, Resource, Amount)
     if not BelongsToPlayer(Get(Context)) then return end
     local kind = Get(Resource)
+    local isBug = BUG_TYPES[kind] == true
     local found = nil
     for _, hand in ipairs(HANDS) do
         local held = heldResource[hand]
-        if held ~= nil and not held.collected and (held.type == nil or held.type == kind)
-            and (held.released == nil or NowMs() - held.released < SQUISH_GRACE_MS) then
+        if held ~= nil and not held.collected and held.bug == isBug then
             found = hand
             if held.released == nil then break end
         end
@@ -887,10 +926,27 @@ local function OnResourceCollected(Context, Resource, Amount)
         found and found .. " hand" or "not from a hand")
     if found == nil then return end
     heldResource[found].collected = true
-    if BUG_TYPES[kind] then
-        HandEffect("Squish", found)
-    else
-        Pick(found, "collected")
+    if isBug then HandEffect("Squish", found) else Pick(found, "collected") end
+end
+
+-- ─── Hands ────────────────────────────────────────────────────────────────────
+
+local function OnHandCoupled(hand)
+    return function(Context)
+        if not BelongsToPlayer(Get(Context)) then return end
+        ExecuteInGameThreadWithDelay(50, function()
+            local ran, err = pcall(function()
+                for _, partner in ipairs(Partners(HandCoupler(hand))) do
+                    Debug("%s hand holds %s", hand, tostring(PathOf(partner)))
+                    ResourceGrabbed(hand, partner)
+                end
+                if not IsHandClimbing(hand) then return end
+                climbHand = hand
+                if Throttled("Climb" .. hand, 150) then return end
+                HandEffect("ClimbGrab", hand)
+            end)
+            if not ran then LogOnce("Hand check failed: " .. tostring(err)) end
+        end)
     end
 end
 
@@ -965,7 +1021,8 @@ local HOOKS = {
     { WEAPONS .. "Shield/BP_AtlasShield.BP_AtlasShield_C:OnHandleGrabbed",              OnShieldGrabbed },
     { WEAPONS .. "Shield/BP_AtlasShield.BP_AtlasShield_C:SetNewShieldState",            OnShieldState },
     { WEAPONS .. "Shield/BP_AtlasShield.BP_AtlasShield_C:OnShieldTakeAnyDamage",        OnShieldDamage },
-    { WEAPONS .. "Shield/BP_AtlasShield.BP_AtlasShield_C:SetShieldBashCooldown",        OnShieldBash },
+    { WEAPONS .. "Shield/BP_AtlasShield.BP_AtlasShield_C:SetShieldBashCooldown",        OnShieldBashCooldown },
+    { "/Game/AtlasProto/Blueprints/Audio/BPC_CharacterVocalization.BPC_CharacterVocalization_C:OnShieldBash", OnShieldBashVoice },
 
     -- Movement
     { PAWN .. "BP_AtlasMovementComponent.BP_AtlasMovementComponent_C:Jump",             OnJump },
@@ -978,8 +1035,6 @@ local HOOKS = {
     { "/Script/Atlas.AtlasPawn:OnRightHandCoupled",                                     OnHandCoupled("Right") },
 
     -- Mushrooms and bugs
-    { "/Script/AtlasGameplay.ResourceBase:Couple",                                      OnResourceGrabbed },
-    { "/Script/AtlasGameplay.ResourceBase:Decouple",                                    OnResourceLetGo },
     { WEAPONS .. "Equip/BP_AtlasEquip_Bow.BP_AtlasEquip_Bow_C:On Resource Collected",   OnResourceCollected },
 
     -- Upgrades
@@ -1056,7 +1111,7 @@ local function UpdatePlayer()
     bowPath, bowHand, bowDraw, bowStep = nil, nil, 0, 0
     shieldHand, shieldState, shieldAway = nil, nil, false
     propelled, crouched, crouchPlayed = false, nil, false
-    moveMode, lastClimb, climbStartZ = 0, -10000, nil
+    moveMode, lastClimb, climbStartZ, climbHand = 0, -10000, nil, nil
     heldResource = {}
     damageBurst = nil
     climbModePaths = {}
