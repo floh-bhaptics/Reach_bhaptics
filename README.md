@@ -9,14 +9,14 @@ bhaptics support for Reach
 If the game crashes, open `Atlas\Binaries\Win64\ue4ss\Mods\mods.txt` and set everything except `Reach_bhaptics` and `Keybinds` to `0`. Those are sample mods that come with UE4SS, and this mod doesn't need them.
 
 ## Supported effects
-- **Damage:** bullets, explosions, melee hits and falls, felt from the direction they come from where the game provides it
-- **Health:** heartbeat at low health, healing with the injector, death
-- **Explosions nearby:** a rumble that gets weaker with distance, even if you don't get hurt
-- **Bow:** drawing and shooting, switching arrow types, taking it from your back and putting it away
+- **Damage:** directional bullets, explosions, melee hits and falls
+- **Health:** heartbeat at low health, healing, death
+- **Explosions nearby**
+- **Bow:** drawing and shooting, switching arrow types, un-/holstering
 - **Shield:** blocking, bashing, throwing and catching
-- **Guns:** recoil in the hand that holds the gun, or in both
+- **Gun recoil**
 - **Climbing:** grabbing holds and pulling yourself up over a ledge
-- **Grapple:** locking on to a point and pulling yourself towards it
-- **Movement:** jumping, landing, crouching, jump pads and the boost from the magnetic gloves
+- **Grapple:** locking on and pulling
+- **Movement:** jumping, landing, crouching, jump pads and boost
 - **Pickups:** plucking mushrooms, picking up and squishing bugs, receiving upgrades
 - **Enemies:** a short warning when an enemy starts to notice you
