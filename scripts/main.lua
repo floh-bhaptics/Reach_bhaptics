@@ -41,7 +41,15 @@ local BOW_DRAW_STEP    = 0.1    -- one BowDraw pulse each time the string moves 
 local BOW_SHOT_MIN     = 0.25   -- letting go of the string below this draw is not a shot
 local BOW_SWAP_MS      = 100    -- bow back in a hand within this time: changed hands, not holstered
 
+local HAND_TICK_MS     = 50
+local PLUCK_DISTANCE   = 12     -- cm: a mushroom or bug that moved this far with the hand has come off
+local SQUISH_GRACE_MS  = 1000   -- a bug is squished up to this long after the hand let go of it
+
 local CROUCH_TICK_MS   = 100
+local CLIMB_CROUCH_MS  = 1000   -- the game ducks the player while climbing and shortly after: not a real crouch
+local MANTLE_HEIGHT    = 40     -- cm: pulled up at least this far during the climb
+local MANTLE_SPEED     = 300    -- cm/s: faster landings are falls
+local MANTLE_AFTER_MS  = 800    -- landing this soon after letting go still counts
 local UPGRADE_QUIET_MS = 10000  -- after a level has loaded: the game hands out the upgrades you already own
 local NOTICED_PAUSE_MS = 3000   -- at most one "noticed" effect in this time
 
@@ -193,12 +201,14 @@ local function PathOf(obj)
     return name:match("^%S+%s+(.+)$") or name
 end
 
--- UE4SS arrays as a plain table of valid objects
+-- UE4SS arrays as a plain table of valid objects. UE4SS hands out the elements
+-- wrapped, just like hook parameters.
 local function ArrayToTable(array)
     local out = {}
     if array == nil then return out end
     if type(array) == "table" then
-        for _, value in ipairs(array) do
+        for _, element in ipairs(array) do
+            local value = IsValid(element) and element or Get(element)
             if IsValid(value) then out[#out + 1] = value end
         end
         return out
@@ -255,7 +265,7 @@ end
 
 local function Partners(coupler)
     if not IsValid(coupler) then return {} end
-    local ran, partners = pcall(function() return coupler:GetPartners() end)
+    local ran, partners = pcall(function() return coupler.CurrentPartners end)
     return ran and ArrayToTable(partners) or {}
 end
 
@@ -628,13 +638,56 @@ local function OnJump(Context)
     Effect("Jump")
 end
 
+-- The player's voice component is told about every change of the movement mode.
+-- Bits from ECustomMovementModeBits; 0 = walking, jumping, falling
+local CLIMBING_BITS = 1 | 2     -- climbing, shimmying
+local MANTLING_BIT  = 8
+local moveMode    = 0
+local lastClimb   = -10000      -- time the last climb (or grapple, ...) ended
+local climbStartZ = nil         -- height of the player at the start of the climb, nil after a pull-up
+
+local function PlayMantle(reason)
+    climbStartZ = nil
+    Debug("Mantle: %s", reason)
+    if not Throttled("Mantle", 500) then Effect("Mantle") end
+end
+
+local function OnMovementModeChanged(Context, NewState, PreviousState)
+    if not BelongsToPlayer(Get(Context)) then return end
+    local state = Get(NewState)
+    if type(state) ~= "number" then return end
+    local before = moveMode
+    moveMode = state
+    if before ~= 0 and state == 0 then lastClimb = NowMs() end
+    if state & CLIMBING_BITS ~= 0 and before & CLIMBING_BITS == 0 then
+        local location = ActorLocation(Player())
+        climbStartZ = location and location.Z
+    end
+    Debug("Movement mode %s -> %d", tostring(Get(PreviousState)), state)
+    if state & MANTLING_BIT ~= 0 and before & MANTLING_BIT == 0 then PlayMantle("game state") end
+end
+
+-- The game's own mantling state is rare: mostly you climb over the edge with
+-- your hands. That is a soft landing at the end of a climb, higher than its start.
+local function PulledUp(speed)
+    if climbStartZ == nil or speed > MANTLE_SPEED then return false end
+    if moveMode == 0 and NowMs() - lastClimb > MANTLE_AFTER_MS then return false end
+    local location = ActorLocation(Player())
+    if location == nil then return false end
+    local height = location.Z - climbStartZ
+    Debug("Landed %.0f cm above the start of the climb", height)
+    if height < MANTLE_HEIGHT then return false end
+    PlayMantle("climbed over the edge")
+    return true
+end
+
 local function OnLanded(Context, LandingVelocity)
     if not BelongsToPlayer(Get(Context)) then return end
     local velocity = ToVector(Get(LandingVelocity))
     if velocity ~= nil then
         local speed = math.abs(velocity.Z)
         Debug("Landed at %.0f cm/s", speed)
-        if speed < LAND_MIN_SPEED then return end
+        if PulledUp(speed) or speed < LAND_MIN_SPEED then return end
     end
     if Throttled("Land", 200) then return end
     Effect("Land")
@@ -670,24 +723,10 @@ local function OnGrappleLock(Context)
     HandEffect("GrappleLock", hand)
 end
 
--- Pulling yourself up at a ledge. The player's voice component is told about
--- every change of the movement mode and keeps a flag for each of them.
-local MANTLING_BIT = 8     -- 1 << ECustomMovementModeBits::Mantling
-local mantling = false
-local function OnMovementModeChanged(Context, NewState, PreviousState)
-    local voice = Get(Context)
-    if not BelongsToPlayer(voice) then return end
-    local state = Get(NewState)
-    local ran, flag = pcall(function() return voice.bMantling end)
-    local now = (ran and flag == true) or (type(state) == "number" and state & MANTLING_BIT ~= 0)
-    Debug("Movement mode %s -> %s%s", tostring(Get(PreviousState)), tostring(state), now and " (mantling)" or "")
-    if now and not mantling and not Throttled("Mantle", 400) then Effect("Mantle") end
-    mantling = now
-end
-
 -- Crouching, with the button or (if the game counts it) by ducking. There are
 -- several ways in and out, so this looks at the state instead of hooking them.
 local crouched = nil       -- nil = not known yet
+local crouchPlayed = false
 local function CrouchTick()
     local movement = Movement()
     if movement == nil then return end
@@ -697,9 +736,16 @@ local function CrouchTick()
     if now == crouched then return end
     local first = crouched == nil
     crouched = now
-    Debug("Crouched: %s (button %s, game %s)", tostring(now), tostring(button), tostring(crouching))
-    if first or IsDead() then return end
-    Effect(now and "Crouch" or "UnCrouch")
+    local climbing = moveMode ~= 0 or NowMs() - lastClimb < CLIMB_CROUCH_MS
+    Debug("Crouched: %s (button %s, game %s%s)", tostring(now), tostring(button), tostring(crouching),
+        climbing and ", climbing" or "")
+    if now then
+        crouchPlayed = not first and not IsDead() and (button == true or not climbing)
+        if crouchPlayed then Effect("Crouch") end
+    elseif crouchPlayed then
+        crouchPlayed = false
+        if not climbing and not IsDead() then Effect("UnCrouch") end
+    end
 end
 
 -- Climbing: a hand that couples to something holds either an object or a
@@ -747,6 +793,104 @@ local function OnHandCoupled(hand)
             end)
             if not ran then LogOnce("Climb check failed: " .. tostring(err)) end
         end)
+    end
+end
+
+-- ─── Mushrooms and bugs ───────────────────────────────────────────────────────
+-- Both are "resources". Mushrooms resist until they have been pulled far enough
+-- off their branch, bugs come along at once. Holding the trigger squishes a bug,
+-- which adds it to the inventory.
+
+local BUG_TYPES = { [7] = true, [8] = true, [9] = true, [10] = true }   -- EResourceType::BugResource0-3
+local heldResource = {}    -- hand -> { path, type, start, picked, released }
+
+local function Pick(hand, reason)
+    local resource = heldResource[hand]
+    if resource == nil or resource.picked then return end
+    resource.picked = true
+    Debug("Picked with the %s hand (%s)", hand, reason)
+    HandEffect("Pick", hand)
+end
+
+local function ResourceState(resource)
+    local ran, resists, pull, threshold = pcall(function()
+        return resource.bResistanceEnabled, resource.PullAmount, resource.PullThreshold
+    end)
+    if ran then return resists == true, pull, threshold end
+    return false, nil, nil
+end
+
+local function OnResourceGrabbed(Context, Coupler, Other)
+    local resource = Get(Context)
+    local hand = HandOfCoupler(Get(Other)) or HandOfCoupler(Get(Coupler))
+    if hand == nil then return end
+    local ran, kind = pcall(function() return resource.ResourceType end)
+    local resists, pull, threshold = ResourceState(resource)
+    Debug("%s hand grabs resource type %s (resists %s, pull %s of %s): %s", hand, tostring(ran and kind or nil),
+        tostring(resists), tostring(pull), tostring(threshold), tostring(PathOf(resource)))
+    heldResource[hand] = { path = PathOf(resource), type = ran and kind or nil, start = ActorLocation(resource) }
+    if not resists then Pick(hand, "no resistance") end
+end
+
+local function OnResourceLetGo(Context)
+    local path = PathOf(Get(Context))
+    for _, hand in ipairs(HANDS) do
+        local resource = heldResource[hand]
+        if resource ~= nil and resource.path == path then
+            resource.released = resource.released or NowMs()
+            Debug("%s hand lets go of the resource", hand)
+        end
+    end
+end
+
+-- Watches a mushroom that is still on its branch
+local function ResourceTick()
+    for _, hand in ipairs(HANDS) do
+        local held = heldResource[hand]
+        if held ~= nil and not held.picked and held.released == nil then
+            local resource = StaticFindObject(held.path)
+            if IsValid(resource) then
+                local resists, pull, threshold = ResourceState(resource)
+                local location, start = ActorLocation(resource), held.start
+                local moved = 0
+                if location ~= nil and start ~= nil then
+                    local dx, dy, dz = location.X - start.X, location.Y - start.Y, location.Z - start.Z
+                    moved = math.sqrt(dx * dx + dy * dy + dz * dz)
+                end
+                if not resists then
+                    Pick(hand, "resistance gone")
+                elseif type(pull) == "number" and type(threshold) == "number" and threshold > 0 and pull >= threshold then
+                    Pick(hand, "pulled far enough")
+                elseif moved > PLUCK_DISTANCE then
+                    Pick(hand, "moved")
+                end
+            end
+        end
+    end
+end
+
+-- A resource was added to the inventory. Only counts if it came from a hand:
+-- putting back a special arrow returns its bug to the inventory as well.
+local function OnResourceCollected(Context, Resource, Amount)
+    if not BelongsToPlayer(Get(Context)) then return end
+    local kind = Get(Resource)
+    local found = nil
+    for _, hand in ipairs(HANDS) do
+        local held = heldResource[hand]
+        if held ~= nil and not held.collected and (held.type == nil or held.type == kind)
+            and (held.released == nil or NowMs() - held.released < SQUISH_GRACE_MS) then
+            found = hand
+            if held.released == nil then break end
+        end
+    end
+    Debug("Resource type %s collected (amount %s, %s)", tostring(kind), tostring(Get(Amount)),
+        found and found .. " hand" or "not from a hand")
+    if found == nil then return end
+    heldResource[found].collected = true
+    if BUG_TYPES[kind] then
+        HandEffect("Squish", found)
+    else
+        Pick(found, "collected")
     end
 end
 
@@ -833,6 +977,11 @@ local HOOKS = {
     { "/Script/Atlas.AtlasPawn:OnLeftHandCoupled",                                      OnHandCoupled("Left") },
     { "/Script/Atlas.AtlasPawn:OnRightHandCoupled",                                     OnHandCoupled("Right") },
 
+    -- Mushrooms and bugs
+    { "/Script/AtlasGameplay.ResourceBase:Couple",                                      OnResourceGrabbed },
+    { "/Script/AtlasGameplay.ResourceBase:Decouple",                                    OnResourceLetGo },
+    { WEAPONS .. "Equip/BP_AtlasEquip_Bow.BP_AtlasEquip_Bow_C:On Resource Collected",   OnResourceCollected },
+
     -- Upgrades
     { PAWN .. "BP_AtlasPlayer.BP_AtlasPlayer_C:UpgradesReceived",                       OnUpgrade("player") },
     { "/Game/AtlasProto/Blueprints/UI/BPC_GauntletUI.BPC_GauntletUI_C:UpgradeRecieved", OnUpgrade("gauntlet") },
@@ -906,7 +1055,9 @@ local function UpdatePlayer()
     playerPath, playerSince = path, NowMs()
     bowPath, bowHand, bowDraw, bowStep = nil, nil, 0, 0
     shieldHand, shieldState, shieldAway = nil, nil, false
-    propelled, mantling, crouched = false, false, nil
+    propelled, crouched, crouchPlayed = false, nil, false
+    moveMode, lastClimb, climbStartZ = 0, -10000, nil
+    heldResource = {}
     damageBurst = nil
     climbModePaths = {}
     if path == nil then
@@ -949,6 +1100,7 @@ end
 Loop("Poll",      POLL_INTERVAL_MS, PollTick)
 Loop("Heartbeat", HEARTBEAT_MS,     HeartbeatTick)
 Loop("Bow",       BOW_TICK_MS,      BowTick)
+Loop("Resource",  HAND_TICK_MS,     ResourceTick)
 Loop("Crouch",    CROUCH_TICK_MS,   CrouchTick)
 
 Log("Version " .. MOD_VERSION .. " loaded" .. (DEBUG and " (debug logging on)" or "") .. ", waiting for the player...")

@@ -28,11 +28,13 @@ Information for developers. To install the mod, see [README.md](README.md).
 | `grapplelock_l`, `grapplelock_r` | Grapple locked on to a point | 1.0 | – |
 | `grapple_l`, `grapple_r` | Grapple fired | 1.0 | – |
 | `climbgrab_l`, `climbgrab_r` | Hand grabs a climbable surface | 1.0 | – |
-| `mantle` | Pulling yourself up at a ledge | 1.0 | – |
-| `crouch`, `uncrouch` | Crouching down, standing up again | 1.0 | – |
+| `mantle` | Pulling yourself up over a ledge at the end of a climb | 1.0 | – |
+| `crouch`, `uncrouch` | Crouching down, standing up again (not while climbing) | 1.0 | – |
 | `jump` | Jump | 1.0 | – |
 | `land` | Landing faster than 250 cm/s | 1.0 | – |
 | `propel` | Launched by a jump pad or boosted by the magnetic gloves | 1.0 | – |
+| `pick_l`, `pick_r` | Mushroom plucked from its branch, bug picked up | 1.0 | – |
+| `squish_l`, `squish_r` | Bug squished in the hand | 1.0 | – |
 | `upgrade` | Upgrade received (not in the first 10 s of a level, when the game restores the ones you own) | 1.0 | – |
 | `noticed` | An enemy becomes aware of you while no other enemy was, at most every 3 s | 1.0 | – |
 
