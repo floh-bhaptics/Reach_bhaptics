@@ -13,7 +13,7 @@ local API_KEY = "FmV0md0OESPjUpwt3TCT"
 
 local MOD_VERSION = "1.1.0"   -- keep in sync with the release tag (v1.1.0)
 local MOD_TAG     = "[Reach_bhaptics] "
-local DEBUG       = false      -- true: log every hook registration and every effect. Keep it false in a release!
+local DEBUG       = false     -- true: log every hook registration and every effect. Keep it false in a release!
 
 -- ─── Tuning ───────────────────────────────────────────────────────────────────
 
@@ -52,7 +52,7 @@ local CROUCH_QUIET_MS  = 3000   -- after a level has loaded: the game often star
 local CLIMB_CROUCH_MS  = 1000   -- the game ducks the player while climbing and shortly after: not a real crouch
 local MANTLE_HEIGHT    = 40     -- cm: pulled up at least this far during the climb
 local MANTLE_SPEED     = 300    -- cm/s: faster landings are falls
-local MANTLE_HEAD      = 50     -- cm: letting go with the head this far above the hand = going over the edge
+local MANTLE_HEAD      = 70     -- cm: letting go with the head this far above the hand = going over the edge
 local MANTLE_AFTER_MS  = 800    -- landing this soon after letting go still counts
 local UPGRADE_QUIET_MS = 10000  -- after a level has loaded: the game hands out the upgrades you already own
 local NOTICED_PAUSE_MS = 3000   -- at most one "noticed" effect in this time
