@@ -8,7 +8,7 @@ Information for developers. To install the mod, see [README.md](README.md).
 
 | Event | Plays when | Intensity | Direction |
 |---|---|---|---|
-| `heartbeat` | Mod connected; every second below 30 % health | 1.0 | – |
+| `heartbeat` | Mod connected; below 30 % health, every 2 s at first, every second near death | 1.0 | – |
 | `bullethit` | Shot by an enemy | 0.4 – 1.0 by damage | angle |
 | `explosionhit` | Damaged by an explosion, if the game reports it as radial damage | 0.4 – 1.0 by damage | angle |
 | `impact` | Any other damage (melee, falling, most boss attacks) | 0.4 – 1.0 by damage | angle if known |
@@ -17,6 +17,7 @@ Information for developers. To install the mod, see [README.md](README.md).
 | `heal` | Injector used | 1.0 | – |
 | `recoil_l`, `recoil_r` | Gun fired | 0.7 handgun, 1.0 shotgun / launcher, × 0.6 supporting hand | – |
 | `bowdraw_l`, `bowdraw_r` | Every 10 % of bow draw, hand on the string | 0.2 – 1.0 by draw | – |
+| `bowhold_l`, `bowhold_r` | Every 200 ms while the drawn string is held, hand on the bow | 0.2 – 1.0 by draw | – |
 | `bowrelease_l`, `bowrelease_r` | Arrow shot, hand on the bow | 0.4 – 1.0 by draw | – |
 | `bowunholster_l`, `bowunholster_r` | Bow taken from the back, hand on the bow | 1.0 | – |
 | `bowholster_l`, `bowholster_r` | Bow let go, flies to the back | 1.0 | – |

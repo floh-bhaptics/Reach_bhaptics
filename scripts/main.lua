@@ -11,14 +11,17 @@
 local APP_ID  = "6b228571ade9ab1d426bf819"
 local API_KEY = "FmV0md0OESPjUpwt3TCT"
 
-local MOD_VERSION = "1.1.0"   -- keep in sync with the release tag (v1.1.0)
+local MOD_VERSION = "1.1.1"   -- keep in sync with the release tag (v1.1.1)
 local MOD_TAG     = "[Reach_bhaptics] "
 local DEBUG       = false     -- true: log every hook registration and every effect. Keep it false in a release!
 
 -- ─── Tuning ───────────────────────────────────────────────────────────────────
 
 local POLL_INTERVAL_MS = 2000   -- how often we look for the player / newly loaded blueprints
-local HEARTBEAT_MS     = 1000   -- low-health heartbeat interval
+local HEARTBEAT_SLOW_MS = 2000  -- heartbeat interval just below LOW_HEALTH ...
+local HEARTBEAT_FAST_MS = 1000  -- ... and close to death
+local HEARTBEAT_FAST_AT = 0.05  -- share of max health from which the heartbeat is at its fastest
+local HEARTBEAT_TICK_MS = 100
 local LOW_HEALTH       = 0.3    -- share of max health below which the heartbeat plays
 
 -- Damage: the intensity grows with the share of max health that a hit takes
@@ -39,6 +42,7 @@ local LAND_MIN_SPEED = 250    -- slower landings are ignored (steps, small ledge
 local BOW_TICK_MS      = 50
 local BOW_DRAW_STEP    = 0.1    -- one BowDraw pulse each time the string moves this much further
 local BOW_SHOT_MIN     = 0.25   -- letting go of the string below this draw is not a shot
+local BOW_HOLD_MS      = 200    -- BowHold repeats this often while the drawn string is held still
 local BOW_SWAP_MS      = 100    -- bow back in a hand within this time: changed hands, not holstered
 
 local SHIELD_READY_MS  = 150    -- bashes this soon after taking the shield are not real ones
@@ -496,6 +500,7 @@ local bowHand  = nil
 local bowDraw  = 0       -- 0..1
 local bowStep  = 0       -- last BowDraw step that was played
 local bowLetGo = -10000  -- time the bow was last let go
+local bowLastPulse = 0  -- time of the last BowDraw or BowHold
 local bowSnap  = nil     -- time of the last shot, while the string is still snapping back
 
 local function ReadDraw()
@@ -578,6 +583,11 @@ local function BowTick()
     local step = math.floor(draw / BOW_DRAW_STEP + 0.001)
     if step > bowStep then
         HandEffect("BowDraw", OtherHand(bowHand), 0.2 + 0.8 * draw)
+        bowLastPulse = NowMs()
+    elseif draw >= BOW_SHOT_MIN and NowMs() - bowLastPulse >= BOW_HOLD_MS then
+        -- Holding the string drawn: named after the hand on the bow, like BowRelease
+        HandEffect("BowHold", bowHand, 0.2 + 0.8 * draw)
+        bowLastPulse = NowMs()
     end
     bowStep = step
 end
@@ -1131,6 +1141,13 @@ end
 
 -- ─── Low-health heartbeat ─────────────────────────────────────────────────────
 
+-- Slow just below LOW_HEALTH, faster the closer the player gets to death
+local lastBeat = -10000
+local function HeartbeatInterval(alpha)
+    local severity = Clamp((LOW_HEALTH - alpha) / (LOW_HEALTH - HEARTBEAT_FAST_AT), 0, 1)
+    return HEARTBEAT_SLOW_MS - severity * (HEARTBEAT_SLOW_MS - HEARTBEAT_FAST_MS)
+end
+
 local function HeartbeatTick()
     local player = Player()
     -- The pause menu takes the controller away from the player pawn
@@ -1138,9 +1155,10 @@ local function HeartbeatTick()
     local health = Prop(player, "AtlasDamageableComponentReference")
     if health == nil or health.IsDead == true then return end
     local alpha = health:GetCurrentHealthAlpha()
-    if type(alpha) == "number" and alpha > 0 and alpha < LOW_HEALTH then
-        Effect("HeartBeat")
-    end
+    if type(alpha) ~= "number" or alpha <= 0 or alpha >= LOW_HEALTH then return end
+    if NowMs() - lastBeat < HeartbeatInterval(alpha) then return end
+    lastBeat = NowMs()
+    Effect("HeartBeat")
 end
 
 -- ─── Loops ────────────────────────────────────────────────────────────────────
@@ -1153,7 +1171,7 @@ local function Loop(name, intervalMs, tick)
 end
 
 Loop("Poll",      POLL_INTERVAL_MS, PollTick)
-Loop("Heartbeat", HEARTBEAT_MS,     HeartbeatTick)
+Loop("Heartbeat", HEARTBEAT_TICK_MS, HeartbeatTick)
 Loop("Bow",       BOW_TICK_MS,      BowTick)
 Loop("Resource",  HAND_TICK_MS,     ResourceTick)
 Loop("Crouch",    CROUCH_TICK_MS,   CrouchTick)
